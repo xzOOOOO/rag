@@ -9,8 +9,12 @@
 使用 LangChain 的 RecursiveCharacterTextSplitter 进行递归字符分块
 """
 import uuid
-from typing import List, Dict, Any
+import os
+from pathlib import Path
+from typing import List, Dict, Any, Union
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import TextLoader, UnstructuredPDFLoader, UnstructuredWordDocumentLoader, UnstructuredMarkdownLoader
+from langchain_core.documents import Document
 from src.models import DocumentChunk, ChunkLevel, HierarchicalChunk
 from src.config import settings
 
@@ -61,7 +65,59 @@ class DocumentProcessor:
             ),
         }
     
-    def process_document(self, text: str, metadata: Dict[str, Any] = None) -> Dict[str, List]:
+    def load(self, file_path: Union[str, Path]) -> List[Document]:
+        """
+        从文件加载文档内容
+        
+        支持的文件格式：
+        - .txt: 纯文本文件
+        - .pdf: PDF 文档
+        - .docx: Word 文档
+        - .md: Markdown 文件
+        
+        Args:
+            file_path: 文件路径（字符串或 Path 对象）
+        
+        Returns:
+            Document 对象列表（来自 langchain_core.documents）
+        
+        Raises:
+            FileNotFoundError: 文件不存在
+            ValueError: 不支持的文件格式
+        """
+        file_path = Path(file_path)
+        
+        if not file_path.exists():
+            raise FileNotFoundError(f"文件不存在：{file_path}")
+        
+        file_ext = file_path.suffix.lower()
+        
+        if file_ext == ".txt":
+            return TextLoader(
+                file_path,
+                encoding="utf8"
+            ).load()
+        elif file_ext == ".pdf":
+            return UnstructuredPDFLoader(
+                file_path,
+                mode="elements",  # 元素模式
+                strategy="hi_res",  # 高分辨率策略
+                # strategy="fast",
+                languages=["eng", "chi_sim"],  # 支持的语言：英文和简体中文
+            ).load()
+        elif file_ext == ".docx":
+            return UnstructuredWordDocumentLoader(
+                file_path,
+            ).load()
+        elif file_ext == ".md":
+            return UnstructuredMarkdownLoader(
+                file_path,
+            ).load()
+        else:
+            raise ValueError(f"不支持的文件格式：{file_ext}，支持的格式：.txt, .pdf, .docx, .md")
+    
+    
+    def process_document(self, file_path: Union[str, Path], metadata: Dict[str, Any] = None) -> Dict[str, List]:
         """
         处理单个文档，生成三层分块结构
         
@@ -72,7 +128,7 @@ class DocumentProcessor:
         3. 将每个 L2 块分为 L3 小块
         
         Args:
-            text: 文档完整文本内容
+            file_path: 文档文件路径（字符串或 Path 对象）
             metadata: 文档元数据，如文件名、文档 ID 等
         
         Returns:
@@ -88,7 +144,15 @@ class DocumentProcessor:
         - L2 的 parent_id 指向 L1，L3 的 parent_id 指向 L2
         - L1/L2 块维护 child_ids 列表，用于追踪子块
         """
-        metadata = metadata or {}
+        # 从文件加载文档
+        docs = self.load(file_path)
+        
+        # 合并所有文档内容为完整文本
+        text = "\n\n".join([doc.page_content for doc in docs])
+        
+        # 如果没有提供元数据，从文件路径中提取
+        if metadata is None:
+            metadata = {"filename": Path(file_path).name}
         
         # 第一层：L1 大块
         l1_docs = self.splitters["l1"].split_text(text)
@@ -149,7 +213,7 @@ class DocumentProcessor:
             "l3_chunks": l3_chunks,
         }
     
-    def process_multiple_documents(self, documents: List[Dict[str, Any]]) -> Dict[str, List]:
+    def process_multiple_documents(self, file_paths: List[Union[str, Path]], metadata_list: List[Dict[str, Any]] = None) -> Dict[str, List]:
         """
         处理多个文档
         
@@ -157,8 +221,8 @@ class DocumentProcessor:
         适合在批量入库时调用。
         
         Args:
-            documents: 文档列表，每个元素格式为：
-                      {"text": "文档内容", "metadata": {"filename": "...", ...}}
+            file_paths: 文档文件路径列表
+            metadata_list: 文档元数据列表（可选），每个元素对应一个文件的元数据
         
         Returns:
             合并后的三层分块结果：
@@ -176,8 +240,9 @@ class DocumentProcessor:
         all_l2 = []
         all_l3 = []
         
-        for doc in documents:
-            result = self.process_document(doc["text"], doc.get("metadata", {}))
+        for i, file_path in enumerate(file_paths):
+            metadata = metadata_list[i] if metadata_list else None
+            result = self.process_document(file_path, metadata)
             all_l1.extend(result["l1_chunks"])
             all_l2.extend(result["l2_chunks"])
             all_l3.extend(result["l3_chunks"])

@@ -68,7 +68,7 @@ class EmbeddingService:
         )
         return response.data[0].embedding
     
-    def get_dense_embeddings(self, texts: List[str]) -> List[List[float]]:
+    def get_dense_embeddings(self, texts: List[str], batch_size: int = 10) -> List[List[float]]:
         """
         批量获取多条文本的 Dense 向量
         
@@ -77,6 +77,7 @@ class EmbeddingService:
         
         Args:
             texts: 文本字符串列表
+            batch_size: 每批处理的文本数量，默认为 10
         
         Returns:
             向量列表的列表，每个元素对应一个输入文本的向量
@@ -85,13 +86,17 @@ class EmbeddingService:
         - 批量处理比逐个调用更高效
         - 注意 API 的批量调用限制和 token 限制
         """
-        response = self.embedding_client.embeddings.create(
-            model=settings.EMBEDDING_MODEL,
-            input=texts,
-            dimensions=settings.EMBEDDING_DIMENSION,
-            encoding_format="float"
-        )
-        return [item.embedding for item in response.data]
+        all_embeddings = []
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i:i + batch_size]
+            response = self.embedding_client.embeddings.create(
+                model=settings.EMBEDDING_MODEL,
+                input=batch,
+                dimensions=settings.EMBEDDING_DIMENSION,
+                encoding_format="float"
+            )
+            all_embeddings.extend([item.embedding for item in response.data])
+        return all_embeddings
     
     def get_sparse_vector(self, text: str) -> Dict[str, float]:
         """

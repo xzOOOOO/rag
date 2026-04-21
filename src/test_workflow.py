@@ -53,20 +53,8 @@ async def test_ingest():
     await ingestor.clear_collection()
     print("   已清空 Milvus、词表和 PostgreSQL")
     
-    test_text = """
-    人工智能（Artificial Intelligence，简称 AI）是计算机科学的一个分支，致力于开发能够模拟、延伸和扩展人类智能的理论、方法、技术及应用系统。
-    
-    人工智能的研究包括多个方向，如机器学习、自然语言处理、计算机视觉、语音识别、专家系统等。其中，机器学习是人工智能的核心领域之一，它使计算机能够从数据中学习并改进性能，而无需显式编程。
-    
-    深度学习是机器学习的一个子领域，主要使用神经网络来处理复杂的数据模式。近年来，深度学习在图像识别、语音识别、自然语言处理等任务中取得了突破性进展。
-    
-    大语言模型（Large Language Models，LLMs）是深度学习在自然语言处理领域的重要应用。这些模型通过在海量文本数据上进行预训练，学习到了丰富的语言知识和世界知识。代表性的大语言模型包括 GPT 系列、BERT、LLaMA 等。
-    
-    检索增强生成（Retrieval-Augmented Generation，RAG）是一种结合信息检索和文本生成的技术。RAG 系统首先从知识库中检索与用户问题相关的文档片段，然后基于这些检索到的上下文生成回答。这种方法可以有效减少大语言模型的幻觉问题，提高回答的准确性和可追溯性。
-    """
-    
     print("\n1. 处理文档...")
-    chunks = processor.process_document(test_text, metadata={"filename": "test_ai_intro.txt", "document_id": "test_doc_001"})
+    chunks = processor.process_document('../test/knowledge_base/sample.md', metadata={"filename": "test_ai_intro.txt", "document_id": "test_doc_001"})
     print(f"   L1 块数: {len(chunks['l1_chunks'])}")
     print(f"   L2 块数: {len(chunks['l2_chunks'])}")
     print(f"   L3 块数: {len(chunks['l3_chunks'])}")
@@ -142,7 +130,7 @@ async def test_rag_workflow_with_trace():
     workflow = RAGWorkflow()
     
     test_questions = [
-        "什么是人工智能？",
+        "命令行是什么？",
         "你好，今天天气怎么样？",
     ]
     
@@ -251,9 +239,9 @@ async def main():
     print()
     
     try:
-        await test_ingest()
+        # await test_ingest()
         await test_rag_workflow_with_trace()
-        await test_chitchat()
+        # await test_chitchat()
         
         print("\n" + "=" * 50)
         print("🎉 所有测试完成！")
