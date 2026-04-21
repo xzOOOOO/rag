@@ -1,3 +1,13 @@
+"""
+文档处理器模块
+
+本模块负责文档的分层分块处理，实现三层分块策略：
+- L1: 大块（父块），用于提供完整上下文
+- L2: 中块（父块），用于 auto-merging 逻辑
+- L3: 小块（叶子块），用于向量检索
+
+使用 LangChain 的 RecursiveCharacterTextSplitter 进行递归字符分块
+"""
 import uuid
 from typing import List, Dict, Any
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -6,9 +16,33 @@ from src.config import settings
 
 
 class DocumentProcessor:
-    """文档处理器：分层分块 L1 -> L2 -> L3"""
+    """
+    文档处理器：分层分块 L1 -> L2 -> L3
+    
+    实现三层分块策略，将文档递归地分为不同粒度的块：
+    - L1: 大块（2000 字符），提供完整上下文
+    - L2: 中块（1000 字符），用于 auto-merging
+    - L3: 小块（500 字符），用于向量检索
+    
+    分块特点：
+    - 使用不同的分隔符优先级，尽量在语义完整处切分
+    - L1/L2/L3 使用不同的 chunk_size 和 chunk_overlap
+    - 维护父子关系，支持后续的 auto-merging 操作
+    """
     
     def __init__(self):
+        """
+        初始化 DocumentProcessor
+        
+        创建三个层级的文本分割器，每个层级配置不同的：
+        - chunk_size: 块大小（字符数）
+        - chunk_overlap: 块重叠大小（字符数）
+        - separators: 分隔符优先级列表（从粗到细）
+        
+        注意：
+        - 分隔符列表按优先级排序，优先在高级别分隔符处切分
+        - L1 使用更粗的分隔符（\n\n\n），L3 使用更细的分隔符（\n）
+        """
         self.splitters = {
             "l1": RecursiveCharacterTextSplitter(
                 chunk_size=settings.CHUNK_SIZES["l1"]["chunk_size"],
@@ -29,14 +63,30 @@ class DocumentProcessor:
     
     def process_document(self, text: str, metadata: Dict[str, Any] = None) -> Dict[str, List]:
         """
-        处理文档，生成三层分块结构
+        处理单个文档，生成三层分块结构
+        
+        将文档递归地分为 L1 -> L2 -> L3 三层，并维护父子关系。
+        分块流程：
+        1. 将文档分为 L1 大块
+        2. 将每个 L1 块分为 L2 中块
+        3. 将每个 L2 块分为 L3 小块
+        
+        Args:
+            text: 文档完整文本内容
+            metadata: 文档元数据，如文件名、文档 ID 等
         
         Returns:
+            字典，包含三层分块结果：
             {
-                "l1_chunks": [HierarchicalChunk, ...],
-                "l2_chunks": [HierarchicalChunk, ...],
-                "l3_chunks": [DocumentChunk, ...]
+                "l1_chunks": [HierarchicalChunk, ...],  # L1 父块列表
+                "l2_chunks": [HierarchicalChunk, ...],  # L2 父块列表
+                "l3_chunks": [DocumentChunk, ...]       # L3 叶子块列表
             }
+        
+        注意：
+        - 每个块都有唯一的 chunk_id（UUID）
+        - L2 的 parent_id 指向 L1，L3 的 parent_id 指向 L2
+        - L1/L2 块维护 child_ids 列表，用于追踪子块
         """
         metadata = metadata or {}
         
@@ -103,11 +153,24 @@ class DocumentProcessor:
         """
         处理多个文档
         
+        批量处理多个文档，合并所有文档的三层分块结果。
+        适合在批量入库时调用。
+        
         Args:
-            documents: [{"text": "...", "metadata": {...}}, ...]
+            documents: 文档列表，每个元素格式为：
+                      {"text": "文档内容", "metadata": {"filename": "...", ...}}
         
         Returns:
-            合并后的三层分块
+            合并后的三层分块结果：
+            {
+                "l1_chunks": [HierarchicalChunk, ...],  # 所有文档的 L1 块
+                "l2_chunks": [HierarchicalChunk, ...],  # 所有文档的 L2 块
+                "l3_chunks": [DocumentChunk, ...]       # 所有文档的 L3 块
+            }
+        
+        注意：
+        - 每个文档独立处理，块 ID 不会冲突
+        - 返回的列表是所有文档分块的简单合并
         """
         all_l1 = []
         all_l2 = []

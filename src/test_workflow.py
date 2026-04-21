@@ -1,3 +1,17 @@
+"""
+RAG 系统测试模块
+
+本模块提供完整的 RAG 系统测试功能，包括：
+- 文档入库测试
+- RAG 工作流测试
+- 闲聊处理测试
+
+测试流程：
+1. 清空旧数据（Milvus、词表、PostgreSQL）
+2. 处理测试文档并入库
+3. 执行 RAG 问答测试
+4. 执行闲聊测试
+"""
 import asyncio
 import sys
 import os
@@ -12,7 +26,22 @@ from src.chat_store import ChatStore
 
 
 async def test_ingest():
-    """测试文档入库"""
+    """
+    测试文档入库
+    
+    测试文档处理、分块和入库的完整流程。
+    包括清空旧数据、处理测试文档、入库等操作。
+    
+    测试内容：
+    - 文档分块（L1/L2/L3 三级层次）
+    - Milvus 向量入库
+    - PostgreSQL 文档块存储
+    - BM25 词表更新
+    
+    注意：
+    - 会清空所有旧数据，谨慎使用
+    - 使用固定的测试文本
+    """
     print("=" * 50)
     print("测试：文档入库")
     print("=" * 50)
@@ -50,7 +79,25 @@ async def test_ingest():
 
 
 async def test_rag_workflow():
-    """测试 RAG 工作流"""
+    """
+    测试 RAG 工作流
+    
+    测试完整的 RAG 问答流程，包括：
+    - 意图分类
+    - 初次检索
+    - 文档打分
+    - 查询重写（如果需要）
+    - 二次检索
+    - 答案生成
+    
+    测试问题包括：
+    - 需要检索的专业问题
+    - 闲聊类问题
+    
+    注意：
+    - 需要先运行 test_ingest() 确保有数据
+    - 会打印详细的检索统计信息
+    """
     print("\n" + "=" * 50)
     print("测试：RAG 问答工作流")
     print("=" * 50)
@@ -81,8 +128,88 @@ async def test_rag_workflow():
     print("\n\n✅ RAG 工作流测试完成！")
 
 
+async def test_rag_workflow_with_trace():
+    """
+    测试 RAG 工作流（带节点执行轨迹输出）
+    
+    使用 invoke_with_trace 方法实时展示工作流每个节点的执行过程。
+    适合在前端或终端展示工作流的调用流程。
+    """
+    print("\n" + "=" * 50)
+    print("测试：RAG 工作流（带执行轨迹）")
+    print("=" * 50)
+    
+    workflow = RAGWorkflow()
+    
+    test_questions = [
+        "什么是人工智能？",
+        "你好，今天天气怎么样？",
+    ]
+    
+    node_name_map = {
+        "classify_intent": "意图分类",
+        "chitchat": "闲聊处理",
+        "retrieve_initial": "初次检索",
+        "grade_documents": "文档打分",
+        "rewrite_question": "查询重写",
+        "retrieve_expanded": "二次检索",
+        "generate_answer": "答案生成",
+    }
+    
+    for i, question in enumerate(test_questions, 1):
+        print(f"\n{'─' * 50}")
+        print(f"问题 {i}: {question}")
+        print(f"{'─' * 50}")
+        
+        async for event in workflow.invoke_with_trace(question):
+            if event["type"] == "node_end":
+                node_name = event["node"]
+                node_display = node_name_map.get(node_name, node_name)
+                data = event["data"]
+                
+                print(f"\n✅ [{node_display}] 完成")
+                
+                if node_name == "classify_intent":
+                    print(f"   意图: {'闲聊' if data.get('is_chitchat') else 'RAG问答'}")
+                
+                elif node_name == "retrieve_initial":
+                    print(f"   检索到 {data.get('results_count', 0)} 条结果")
+                
+                elif node_name == "grade_documents":
+                    print(f"   相关性: {data.get('relevance', 'unknown')}")
+                    print(f"   置信度: {data.get('confidence', 0)}")
+                    print(f"   理由: {data.get('reason', '')}")
+                
+                elif node_name == "rewrite_question":
+                    print(f"   策略: {data.get('strategy')}")
+                    print(f"   重写后: {data.get('rewritten_query', '')}")
+                
+                elif node_name == "retrieve_expanded":
+                    print(f"   检索到 {data.get('results_count', 0)} 条结果")
+                
+                elif node_name == "chitchat":
+                    print(f"   回答预览: {data.get('answer_preview', '')}")
+            
+            elif event["type"] == "final_result":
+                print(f"\n{'=' * 50}")
+                print(f"最终答案: {event['answer']}")
+                print(f"{'=' * 50}")
+    
+    print("\n\n✅ 带执行轨迹的 RAG 工作流测试完成！")
+
+
 async def test_chitchat():
-    """测试闲聊处理"""
+    """
+    测试闲聊处理
+    
+    测试系统的闲聊处理能力。
+    验证意图分类是否正确识别闲聊问题，
+    以及 LLM 是否能生成友好的闲聊回复。
+    
+    注意：
+    - 闲聊问题不会触发检索
+    - 直接使用 LLM 生成回复
+    """
     print("\n" + "=" * 50)
     print("测试：闲聊处理")
     print("=" * 50)
@@ -104,7 +231,17 @@ async def test_chitchat():
 
 
 async def main():
-    """主测试函数"""
+    """
+    主测试函数
+    
+    协调所有测试的执行顺序。
+    默认只运行文档入库测试，其他测试需要手动启用。
+    
+    注意：
+    - 会打印系统配置信息
+    - 使用 try-except 捕获异常
+    - 失败时打印详细堆栈信息
+    """
     print("\n🚀 开始测试 RAG 系统")
     print(f"OpenAI 模型: {settings.OPENAI_MODEL}")
     print(f"Embedding 模型: {settings.EMBEDDING_MODEL}")
@@ -115,8 +252,8 @@ async def main():
     
     try:
         await test_ingest()
-        # await test_rag_workflow()
-        # await test_chitchat()
+        await test_rag_workflow_with_trace()
+        await test_chitchat()
         
         print("\n" + "=" * 50)
         print("🎉 所有测试完成！")
