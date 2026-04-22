@@ -17,6 +17,7 @@ from langgraph.graph import StateGraph, END
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 import json
+import asyncio
 
 from src.config import settings
 from src.models import RetrievalResult, RewriteResult, RewriteStrategy, GradeResponse, HierarchicalChunk, ChunkLevel
@@ -30,6 +31,8 @@ from src.prompts import (
     HYDE_PROMPT,
     COMPLEX_REWRITE_PROMPT,
     GENERATE_ANSWER_PROMPT,
+    GENERATE_WITH_HISTORY_PROMPT,
+    CONVERSATION_SUMMARY_PROMPT,
     GRADE_ANSWER_PROMPT,
 )
 from src.logger import setup_logger, get_logger
@@ -51,6 +54,7 @@ class GraphState(TypedDict):
     - expanded_results: 二次检索结果
     - grade_result: 文档相关性打分结果
     - context: 构建的上下文
+    - history_context: 对话历史上下文（用于对话记忆）
     - answer: 生成的答案
     - rewrite_strategy: 使用的重写策略
     - is_chitchat: 是否为闲聊
@@ -69,6 +73,7 @@ class GraphState(TypedDict):
     grade_result: Optional[GradeResponse]
     
     context: Optional[str]
+    history_context: Optional[str]
     answer: Optional[str]
     
     rewrite_strategy: Optional[str]
@@ -475,18 +480,35 @@ class RAGWorkflow:
             "context": context,
         }
     
-    def generate_answer(self, state: GraphState) -> dict:
+    async def generate_answer(self, state: GraphState) -> dict:
         question = state["question"]
         context = state["context"]
+        history_task = state.get("history_task")
+        
         logger.info("正在生成答案，问题: %s", question[:50])
         logger.debug("上下文长度: %d 字符", len(context) if context else 0)
         
-        messages = GENERATE_ANSWER_PROMPT.format_messages(
-            context=context,
-            question=question,
-        )
+        if history_task:
+            history_context = await history_task
+            if history_context:
+                logger.debug("使用对话历史上下文，长度: %d 字符", len(history_context))
+                messages = GENERATE_WITH_HISTORY_PROMPT.format_messages(
+                    history=history_context,
+                    context=context,
+                    question=question,
+                )
+            else:
+                messages = GENERATE_ANSWER_PROMPT.format_messages(
+                    context=context,
+                    question=question,
+                )
+        else:
+            messages = GENERATE_ANSWER_PROMPT.format_messages(
+                context=context,
+                question=question,
+            )
         
-        response = self.llm.invoke(messages)
+        response = await self.llm.ainvoke(messages)
         logger.info("答案生成完成，长度: %d 字符", len(response.content))
         
         return {"answer": response.content}
@@ -525,6 +547,116 @@ class RAGWorkflow:
         
         return pydantic_chunks
     
+    async def _build_history_context(self, session_id: str) -> Optional[str]:
+        """
+        构建对话历史上下文
+        
+        从数据库获取历史消息，并根据配置决定是否生成摘要。
+        使用混合记忆策略：最近消息完整保留，早期消息生成摘要。
+        
+        Args:
+            session_id: 会话 ID
+        
+        Returns:
+            格式化的对话历史上下文字符串，如果无历史或功能未启用则返回 None
+        
+        注意：
+        - 如果 MEMORY_CONFIG.enabled 为 False，直接返回 None
+        - 会排除当前轮次的用户消息（最后一条）
+        - 如果消息数较少，直接返回完整历史
+        - 如果消息数较多，早期消息会生成摘要以节省 Token
+        """
+        if not settings.MEMORY_CONFIG["enabled"]:
+            return None
+        
+        max_history = settings.MEMORY_CONFIG["max_history_messages"]
+        recent_count = settings.MEMORY_CONFIG["recent_messages"]
+        use_summary = settings.MEMORY_CONFIG["use_summary"]
+        
+        messages = await self.chat_store.get_session_messages(session_id, limit=max_history)
+        
+        logger.info("获取到 %d 条历史消息（session_id: %s）", len(messages) if messages else 0, session_id[:8])
+        
+        if not messages or len(messages) <= 1:
+            logger.info("历史消息不足，跳过对话记忆")
+            return None
+        
+        messages = messages[:-1]
+        
+        if len(messages) <= recent_count:
+            return self._format_messages(messages)
+        
+        recent_messages = messages[-recent_count:]
+        older_messages = messages[:-recent_count]
+        
+        history_context = ""
+        
+        if use_summary and len(older_messages) >= settings.MEMORY_CONFIG["summary_threshold"]:
+            summary = await self._generate_conversation_summary(older_messages)
+            history_context += f"[早期对话摘要]\n{summary}\n\n"
+        else:
+            history_context += "[早期对话]\n"
+            history_context += self._format_messages(older_messages)
+            history_context += "\n\n"
+        
+        history_context += "[最近对话]\n"
+        history_context += self._format_messages(recent_messages)
+        
+        logger.info("构建对话历史上下文，消息数: %d", len(messages))
+        
+        return history_context
+    
+    async def _generate_conversation_summary(self, messages: List) -> str:
+        """
+        生成对话摘要
+        
+        使用 LLM 将早期对话历史压缩成简洁的摘要，保留关键信息。
+        
+        Args:
+            messages: 历史消息列表
+        
+        Returns:
+            对话摘要字符串
+        
+        注意：
+        - 如果摘要生成失败，会降级返回最近 4 条消息
+        - 使用异步调用避免阻塞
+        """
+        formatted_conversation = self._format_messages(messages)
+        
+        messages_for_summary = [
+            SystemMessage(content="你是一个对话摘要专家。请将以下对话历史压缩成简洁的摘要，保留关键信息。"),
+            HumanMessage(content=f"对话历史：\n{formatted_conversation}\n\n请生成对话摘要："),
+        ]
+        
+        try:
+            response = await self.llm.ainvoke(messages_for_summary)
+            summary = response.content
+            logger.info("生成对话摘要，长度: %d 字符", len(summary))
+            return summary
+        except Exception as e:
+            logger.warning("生成对话摘要失败: %s", str(e))
+            return self._format_messages(messages[-4:])
+    
+    def _format_messages(self, messages: List) -> str:
+        """
+        格式化消息列表为可读文本
+        
+        将消息对象转换为 "角色: 内容" 的格式。
+        
+        Args:
+            messages: 消息对象列表
+        
+        Returns:
+            格式化后的消息字符串
+        """
+        formatted_lines = []
+        for msg in messages:
+            role_label = "用户" if msg.role == "user" else "助手"
+            formatted_lines.append(f"{role_label}: {msg.content}")
+        
+        return "\n".join(formatted_lines)
+    
     async def invoke(self, question: str, session_id: Optional[str] = None) -> dict:
         logger.info("工作流被调用，问题: %s", question[:50])
         
@@ -540,9 +672,12 @@ class RAGWorkflow:
             content=question,
         )
         
+        history_task = asyncio.create_task(self._build_history_context(session_id))
+        
         initial_state = {
             "question": question,
             "session_id": session_id,
+            "history_task": history_task,
         }
         
         result = await self.app.ainvoke(initial_state)
@@ -554,6 +689,8 @@ class RAGWorkflow:
             answer = result.get("answer", "")
             logger.info("RAG 工作流执行完成，答案长度: %d", len(answer) if answer else 0)
         
+        history_context = await history_task
+        
         await self.chat_store.add_message(
             session_id=session_id,
             role="assistant",
@@ -563,6 +700,7 @@ class RAGWorkflow:
                 "initial_results": len(result.get("initial_results", [])),
                 "expanded_results": len(result.get("expanded_results", [])),
                 "rewrite_strategy": result.get("rewrite_strategy"),
+                "has_history": history_context is not None,
             },
         )
         
@@ -585,9 +723,12 @@ class RAGWorkflow:
             content=question,
         )
         
+        history_task = asyncio.create_task(self._build_history_context(session_id))
+        
         initial_state = {
             "question": question,
             "session_id": session_id,
+            "history_task": history_task,
         }
         
         final_result = None
@@ -611,6 +752,12 @@ class RAGWorkflow:
                 answer = merged_state.get("answer", "")
                 logger.info("RAG 工作流执行完成（带追踪），答案长度: %d", len(answer) if answer else 0)
             
+            history_context = await history_task
+            
+            # 注入 session_id 和 has_history 到返回结果中
+            merged_state["session_id"] = session_id
+            merged_state["has_history"] = history_context is not None
+            
             await self.chat_store.add_message(
                 session_id=session_id,
                 role="assistant",
@@ -620,6 +767,7 @@ class RAGWorkflow:
                     "initial_results": len(merged_state.get("initial_results", [])),
                     "expanded_results": len(merged_state.get("expanded_results", [])),
                     "rewrite_strategy": merged_state.get("rewrite_strategy"),
+                    "has_history": history_context is not None,
                 },
             )
             

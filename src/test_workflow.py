@@ -218,12 +218,152 @@ async def test_chitchat():
     print("\n\n✅ 闲聊测试完成！")
 
 
+async def test_conversation_memory():
+    """
+    测试对话记忆功能
+    
+    验证系统能否在多轮对话中：
+    1. 理解代词指代（它、这个、那个）
+    2. 保持话题连贯性
+    3. 正确处理话题切换
+    """
+    print("\n" + "=" * 50)
+    print("测试：对话记忆增强")
+    print("=" * 50)
+    
+    workflow = RAGWorkflow()
+    
+    session_id = None
+    
+    conversation_sequence = [
+        {
+            "question": "什么是人工智能？",
+            "description": "第一轮：基础问题"
+        },
+        {
+            "question": "它有哪些应用领域？",
+            "description": "第二轮：使用代词'它'指代人工智能"
+        },
+        {
+            "question": "这些技术会取代人类吗？",
+            "description": "第三轮：延续话题，使用'这些技术'"
+        },
+        {
+            "question": "那机器学习呢？",
+            "description": "第四轮：相关话题切换"
+        },
+    ]
+    
+    for i, turn in enumerate(conversation_sequence, 1):
+        print(f"\n{'─' * 50}")
+        print(f"第 {i} 轮对话 - {turn['description']}")
+        print(f"{'─' * 50}")
+        print(f"用户: {turn['question']}")
+        
+        result = await workflow.invoke(turn['question'], session_id=session_id)
+        
+        if session_id is None:
+            session_id = result.get('session_id')
+            print(f"[会话ID: {session_id}]")
+        
+        if result.get("is_chitchat"):
+            print(f"助手: {result.get('chitchat_answer')}")
+        else:
+            answer = result.get('answer', '')
+            print(f"助手: {answer}")
+            
+            metadata = result.get('metadata', {})
+            has_history = metadata.get('has_history', False)
+            print(f"\n[记忆状态] {'✅ 使用对话历史' if has_history else '⭕ 无历史记录'}")
+        
+        print(f"\n[初次召回结果数]: {len(result.get('initial_results', []))}")
+        print(f"[二次召回结果数]: {len(result.get('expanded_results', []))}")
+    
+    print("\n\n✅ 对话记忆测试完成！")
+
+
+async def test_conversation_memory_with_trace():
+    """
+    测试对话记忆功能（带执行轨迹）
+    """
+    print("\n" + "=" * 50)
+    print("测试：对话记忆增强（带执行轨迹）")
+    print("=" * 50)
+    
+    workflow = RAGWorkflow()
+    
+    await workflow.chat_store.create_tables()
+    session_id = await workflow.chat_store.create_session(title="测试对话")
+    print(f"\n[创建会话ID: {session_id}]")
+    
+    conversation_sequence = [
+        {
+            "question": "什么是命令行？",
+            "description": "第一轮：询问命令行定义"
+        },
+        {
+            "question": "它有什么优势？",
+            "description": "第二轮：使用代词'它'"
+        },
+        {
+            "question": "如何使用命令行？",
+            "description": "第三轮：深入使用方法"
+        },
+    ]
+    
+    node_name_map = {
+        "classify_intent": "意图分类",
+        "chitchat": "闲聊处理",
+        "retrieve_initial": "初次检索",
+        "grade_documents": "文档打分",
+        "rewrite_question": "查询重写",
+        "retrieve_expanded": "二次检索",
+        "generate_answer": "答案生成",
+    }
+    
+    for i, turn in enumerate(conversation_sequence, 1):
+        print(f"\n{'=' * 50}")
+        print(f"第 {i} 轮对话 - {turn['description']}")
+        print(f"{'=' * 50}")
+        print(f"用户: {turn['question']}")
+        print(f"[使用会话ID: {session_id}]")
+        
+        async for event in workflow.invoke_with_trace(turn['question'], session_id=session_id):
+            if event["type"] == "node_end":
+                node_name = event["node"]
+                node_display = node_name_map.get(node_name, node_name)
+                data = event["data"]
+                
+                print(f"\n✅ [{node_display}] 完成")
+                
+                if node_name == "classify_intent":
+                    print(f"   意图: {'闲聊' if data.get('is_chitchat') else 'RAG问答'}")
+                
+                elif node_name == "retrieve_initial":
+                    print(f"   检索到 {data.get('results_count', 0)} 条结果")
+                
+                elif node_name == "grade_documents":
+                    print(f"   相关性: {data.get('relevance', 'unknown')}")
+                    print(f"   置信度: {data.get('confidence', 0)}")
+            
+            elif event["type"] == "final_result":
+                print(f"\n{'─' * 50}")
+                print(f"最终答案: {event['answer']}")
+                print(f"{'─' * 50}")
+                
+                metadata = event['full_result']
+                has_history = metadata.get('has_history', False)
+                print(f"\n[记忆状态] {'✅ 使用对话历史' if has_history else '⭕ 无历史记录'}")
+    
+    print("\n\n✅ 带执行轨迹的对话记忆测试完成！")
+
+
 async def main():
     """
     主测试函数
     
     协调所有测试的执行顺序。
-    默认只运行文档入库测试，其他测试需要手动启用。
+    默认运行对话记忆测试，其他测试需要手动启用。
     
     注意：
     - 会打印系统配置信息
@@ -236,11 +376,13 @@ async def main():
     print(f"Rerank 模型: {settings.DASHSCOPE_RERANK_MODEL}")
     print(f"Milvus URI: {settings.MILVUS_URI}")
     print(f"PostgreSQL: {settings.POSTGRES_HOST}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}")
+    print(f"对话记忆: {'✅ 已启用' if settings.MEMORY_CONFIG['enabled'] else '⭕ 未启用'}")
     print()
     
     try:
-        # await test_ingest()
-        await test_rag_workflow_with_trace()
+        await test_ingest()
+        # await test_rag_workflow_with_trace()
+        await test_conversation_memory_with_trace()
         # await test_chitchat()
         
         print("\n" + "=" * 50)

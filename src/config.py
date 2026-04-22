@@ -165,6 +165,21 @@ class Settings:
         # 支持的所有重写策略列表
         "strategies": ["step_back", "hyde", "complex"],
     }
+    
+    # ==================== 对话记忆配置 ====================
+    # 控制对话历史上下文的使用
+    MEMORY_CONFIG: dict = {
+        # 是否启用对话记忆功能
+        "enabled": os.getenv("MEMORY_ENABLED", "true").lower() == "true",
+        # 获取最近的消息数量（用于完整保留）
+        "recent_messages": int(os.getenv("MEMORY_RECENT_MESSAGES", "6")),
+        # 早期对话是否生成摘要（节省 Token）
+        "use_summary": os.getenv("MEMORY_USE_SUMMARY", "true").lower() == "true",
+        # 摘要生成的消息阈值（超过此数量的早期消息会生成摘要）
+        "summary_threshold": int(os.getenv("MEMORY_SUMMARY_THRESHOLD", "10")),
+        # 最大历史消息数量（防止上下文过长）
+        "max_history_messages": int(os.getenv("MEMORY_MAX_HISTORY", "20")),
+    }
 
 
 # 创建全局配置实例，供整个系统使用
