@@ -1,0 +1,118 @@
+version: '3.8'
+
+services:
+  app:
+    build: .
+    container_name: ragflow
+    restart: always
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+    environment:
+      # OpenAI LLM 配置
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-your_openai_api_key}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+
+      # Embedding 向量服务配置
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-v2}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1536}
+
+      # DashScope Rerank 重排序配置
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-your_dashscope_api_key}
+      DASHSCOPE_RERANK_MODEL: ${DASHSCOPE_RERANK_MODEL:-qwen3-rerank}
+      RERANK_TOP_N: ${RERANK_TOP_N:-10}
+      RERANK_INSTRUCTION: ${RERANK_INSTRUCTION:-Given a web search query, retrieve relevant passages that answer the query.}
+
+      # 连接 PostgreSQL
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: rag_db
+
+      # 连接 Milvus
+      MILVUS_HOST: milvus
+      MILVUS_PORT: 19530
+      MILVUS_COLLECTION: rag_documents
+
+      # 词表路径配置
+      VOCAB_PATH: data/vocab.json
+
+      # 文档分块配置
+      L1_CHUNK_SIZE: ${L1_CHUNK_SIZE:-2000}
+      L1_CHUNK_OVERLAP: ${L1_CHUNK_OVERLAP:-200}
+      L2_CHUNK_SIZE: ${L2_CHUNK_SIZE:-1000}
+      L2_CHUNK_OVERLAP: ${L2_CHUNK_OVERLAP:-100}
+      L3_CHUNK_SIZE: ${L3_CHUNK_SIZE:-500}
+      L3_CHUNK_OVERLAP: ${L3_CHUNK_OVERLAP:-50}
+
+      # 检索配置
+      INITIAL_TOP_K: ${INITIAL_TOP_K:-50}
+      RRF_TOP_K: ${RRF_TOP_K:-30}
+      EXPANDED_TOP_K: ${EXPANDED_TOP_K:-30}
+      FINAL_CONTEXT_DOCS: ${FINAL_CONTEXT_DOCS:-5}
+
+      # Auto-merging 配置
+      MERGE_THRESHOLD: ${MERGE_THRESHOLD:-3}
+      MERGE_TARGET_LEVEL: ${MERGE_TARGET_LEVEL:-l1}
+
+      # 打分配置
+      GRADE_THRESHOLD: ${GRADE_THRESHOLD:-0.7}
+
+      # 查询重写配置
+      DEFAULT_REWRITE_STRATEGY: ${DEFAULT_REWRITE_STRATEGY:-hyde}
+
+      # 对话记忆配置
+      MEMORY_ENABLED: ${MEMORY_ENABLED:-true}
+      MEMORY_RECENT_MESSAGES: ${MEMORY_RECENT_MESSAGES:-6}
+      MEMORY_USE_SUMMARY: ${MEMORY_USE_SUMMARY:-true}
+      MEMORY_SUMMARY_THRESHOLD: ${MEMORY_SUMMARY_THRESHOLD:-10}
+      MEMORY_MAX_HISTORY: ${MEMORY_MAX_HISTORY:-20}
+    volumes:
+      - ./data:/app/data
+
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: rag_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  milvus:
+    image: milvusdb/milvus:v2.3.0
+    container_name: milvus
+    restart: always
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+    ports:
+      - "19530:19530"
+    volumes:
+      - milvus_data:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  postgres_data:
+  milvus_data:

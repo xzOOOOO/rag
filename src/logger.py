@@ -6,7 +6,7 @@ from pathlib import Path
 def setup_logger(
     name: str = "rag",
     log_level: str = "INFO",
-    log_file: str = "logs/rag.log",
+    log_file: str = "../logs/rag.log",
     enable_console: bool = True,
     enable_file: bool = True,
 ) -> logging.Logger:
