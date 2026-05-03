@@ -5,14 +5,14 @@ RAG 工作流模块
 - 意图分类（闲聊 vs RAG 问答）
 - 初次检索和文档合并
 - 文档相关性打分
-- 查询重写（Step-back、HyDE、复杂查询重写）
+- 查询重写（委托给 query_rewriter）
 - 二次检索和文档合并
 - 答案生成
 
 工作流图结构：
 classify_intent -> [chitchat | retrieve_initial] -> grade_documents -> [generate | rewrite] -> retrieve_expanded -> generate_answer
 """
-from typing import TypedDict, List, Optional, Literal, AsyncGenerator,Dict
+from typing import TypedDict, List, Optional, Literal, AsyncGenerator, Dict
 from langgraph.graph import StateGraph, END
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
@@ -20,20 +20,18 @@ import json
 import asyncio
 
 from src.config import settings
-from src.models import RetrievalResult, RewriteResult, RewriteStrategy, GradeResponse, HierarchicalChunk, ChunkLevel
+from src.models import RetrievalResult, GradeResponse, HierarchicalChunk, ChunkLevel
 from src.retriever import Retriever
-from src.auto_merge import AutoMerger
+from src.auto_merge import merge as auto_merge
 from src.embedding_service import EmbeddingService
 from src.chat_store import ChatStore
+from src.query_rewriter import rewrite as rewrite_query
+from src.history_manager import build_history_context
+from src.result_merger import merge_retrieval_results, get_parent_chunks
 from src.prompts import (
     GRADE_PROMPT,
-    STEP_BACK_PROMPT,
-    HYDE_PROMPT,
-    COMPLEX_REWRITE_PROMPT,
     GENERATE_ANSWER_PROMPT,
     GENERATE_WITH_HISTORY_PROMPT,
-    CONVERSATION_SUMMARY_PROMPT,
-    GRADE_ANSWER_PROMPT,
 )
 from src.logger import setup_logger, get_logger
 
@@ -41,25 +39,6 @@ logger = setup_logger("rag.workflow")
 
 
 class GraphState(TypedDict):
-    """
-    LangGraph 图状态定义
-    
-    属性说明：
-    - question: 用户问题
-    - session_id: 会话 ID（可选）
-    - rewrite_query: 重写后的查询
-    - step_back_question: Step-back 策略生成的更抽象的问题
-    - hypothetical_doc: HyDE 策略生成的假设文档
-    - initial_results: 初次检索结果
-    - expanded_results: 二次检索结果
-    - grade_result: 文档相关性打分结果
-    - context: 构建的上下文
-    - history_context: 对话历史上下文（用于对话记忆）
-    - answer: 生成的答案
-    - rewrite_strategy: 使用的重写策略
-    - is_chitchat: 是否为闲聊
-    - chitchat_answer: 闲聊回答
-    """
     question: str
     session_id: Optional[str]
     
@@ -71,6 +50,7 @@ class GraphState(TypedDict):
     expanded_results: Optional[List[RetrievalResult]]
     
     grade_result: Optional[GradeResponse]
+    grade_feedback: Optional[str]
     
     context: Optional[str]
     history_context: Optional[str]
@@ -83,37 +63,9 @@ class GraphState(TypedDict):
 
 
 class RAGWorkflow:
-    """
-    RAG LangGraph 工作流
-    
-    实现完整的 RAG 问答流程，包括：
-    - 意图分类：区分闲聊和需要检索的专业问题
-    - 初次检索：使用混合检索（Dense + Sparse）
-    - 文档合并：Auto-merging 策略
-    - 相关性打分：判断检索到的文档是否相关
-    - 查询重写：支持 Step-back、HyDE、复杂查询重写
-    - 二次检索：使用重写后的查询再次检索
-    - 答案生成：基于检索到的上下文生成答案
-    
-    注意：
-    - 工作流使用 LangGraph 构建
-    - 支持异步操作
-    - 自动保存聊天历史到数据库
-    """
     
     def __init__(self):
-        """
-        初始化 RAGWorkflow
-        
-        初始化所有依赖组件：
-        - Retriever: 检索器
-        - AutoMerger: 文档合并器
-        - EmbeddingService: 嵌入服务
-        - ChatStore: 聊天历史存储
-        - LLM: 大语言模型
-        """
         self.retriever = Retriever()
-        self.auto_merger = AutoMerger()
         self.embedding_service = EmbeddingService()
         self.chat_store = ChatStore()
         self.chat_store.init_engine()
@@ -129,28 +81,6 @@ class RAGWorkflow:
         logger.info("RAGWorkflow 初始化成功")
     
     def _build_graph(self):
-        """
-        构建 LangGraph 图
-        
-        构建完整的 RAG 工作流图，包括以下节点：
-        1. classify_intent: 意图分类
-        2. chitchat: 闲聊处理
-        3. retrieve_initial: 初次检索
-        4. grade_documents: 文档打分
-        5. rewrite_question: 查询重写
-        6. retrieve_expanded: 二次检索
-        7. generate_answer: 答案生成
-        
-        流程：
-        - classify_intent -> [chitchat | retrieve_initial]
-        - chitchat -> END
-        - retrieve_initial -> grade_documents
-        - grade_documents -> [generate | rewrite]
-        - rewrite -> retrieve_expanded -> generate_answer -> END
-        
-        Returns:
-            编译后的 LangGraph 图
-        """
         workflow = StateGraph(GraphState)
         
         workflow.add_node("classify_intent", self.classify_intent)
@@ -192,21 +122,6 @@ class RAGWorkflow:
         return workflow.compile()
     
     def classify_intent(self, state: GraphState) -> dict:
-        """
-        意图分类：判断是闲聊还是需要检索的 RAG 问题
-        
-        使用 LLM 分析用户问题，返回 JSON 格式的意图判断结果。
-        
-        Args:
-            state: 当前图状态，包含 question
-        
-        Returns:
-            {"is_chitchat": bool}
-        
-        注意：
-        - 如果 JSON 解析失败，默认为 RAG 问题
-        - 使用零温度以确保一致性
-        """
         question = state["question"]
         logger.info("正在分类意图，问题: %s", question[:50])
         
@@ -228,31 +143,11 @@ class RAGWorkflow:
         return {"is_chitchat": is_chitchat}
     
     def route_intent(self, state: GraphState) -> Literal["chitchat", "rag"]:
-        """
-        路由：根据意图分类结果选择路径
-        
-        Args:
-            state: 当前图状态，包含 is_chitchat
-        
-        Returns:
-            "chitchat" 或 "rag"
-        """
         if state["is_chitchat"]:
             return "chitchat"
         return "rag"
     
     def chitchat(self, state: GraphState) -> dict:
-        """
-        闲聊处理
-        
-        对于闲聊类问题，直接使用 LLM 生成友好回复。
-        
-        Args:
-            state: 当前图状态，包含 question
-        
-        Returns:
-            {"chitchat_answer": str}
-        """
         question = state["question"]
         logger.info("处理闲聊问题: %s", question[:50])
         
@@ -267,22 +162,6 @@ class RAGWorkflow:
         return {"chitchat_answer": response.content}
     
     async def retrieve_initial(self, state: GraphState) -> dict:
-        """
-        初次召回节点
-        
-        使用混合检索（Dense + Sparse）获取相关文档，
-        然后通过 Auto-merging 策略合并相关块。
-        
-        Args:
-            state: 当前图状态，包含 question
-        
-        Returns:
-            {"initial_results": List[RetrievalResult], "context": str}
-        
-        注意：
-        - 如果没有检索结果，返回空上下文
-        - 会从数据库获取父块用于合并
-        """
         query = state["question"]
         logger.info("初次检索，查询: %s", query[:50])
         
@@ -303,15 +182,16 @@ class RAGWorkflow:
                 "context": "",
             }
         
+        # 获取父块用于 Auto-merging
         parent_ids = set()
         for result in results:
             if result.parent_id:
                 parent_ids.add(result.parent_id)
         
         logger.debug("正在获取 %d 个父块", len(parent_ids))
-        parent_chunks = await self._get_parent_chunks_from_db(list(parent_ids))
+        parent_chunks = await get_parent_chunks(self.chat_store, list(parent_ids))
         
-        merged_chunks = self.auto_merger.merge(results, parent_chunks)
+        merged_chunks = auto_merge(results, parent_chunks)
         logger.info("合并为 %d 个块", len(merged_chunks))
         
         context = "\n\n".join([chunk.content for chunk in merged_chunks])
@@ -323,22 +203,6 @@ class RAGWorkflow:
         }
     
     def grade_documents(self, state: GraphState) -> dict:
-        """
-        相关性打分节点
-        
-        使用 LLM 对检索到的文档进行相关性打分，
-        判断文档是否与问题相关。
-        
-        Args:
-            state: 当前图状态，包含 question 和 context
-        
-        Returns:
-            {"grade_result": GradeResponse}
-        
-        注意：
-        - 使用结构化输出确保返回格式一致
-        - 打分结果用于决定是生成答案还是重写查询
-        """
         question = state["question"]
         context = state["context"]
         logger.info("正在对文档进行相关性打分，问题: %s", question[:50])
@@ -353,84 +217,29 @@ class RAGWorkflow:
         grade_result = structured_llm.invoke(messages)
         logger.info("打分结果: 相关性=%s, 置信度=%s", grade_result.relevance, grade_result.confidence)
         
-        return {"grade_result": grade_result}
+        # 不相关时提取反馈信息
+        grade_feedback = ""
+        if grade_result.relevance == "no":
+            grade_feedback = grade_result.reason
+            logger.info("打分反馈: %s", grade_feedback)
+        
+        return {"grade_result": grade_result, "grade_feedback": grade_feedback}
     
     def route_after_grading(self, state: GraphState) -> Literal["generate", "rewrite"]:
-        """
-        打分后路由
-        
-        根据文档相关性打分结果决定下一步：
-        - 相关：直接生成答案
-        - 不相关：重写查询后再次检索
-        
-        Args:
-            state: 当前图状态，包含 grade_result
-        
-        Returns:
-            "generate" 或 "rewrite"
-        """
         if state["grade_result"].relevance == "yes":
             return "generate"
         else:
             return "rewrite"
     
     def rewrite_question(self, state: GraphState) -> dict:
-        """
-        查询重写节点
-        
-        根据配置的重写策略，使用 LLM 重写查询以提高检索效果。
-        支持三种策略：
-        - step_back: 生成更抽象的问题
-        - hyde: 生成假设文档
-        - complex: 复杂查询重写（默认）
-        
-        Args:
-            state: 当前图状态，包含 question
-        
-        Returns:
-            根据策略返回不同的重写结果
-        
-        注意：
-        - 策略在配置文件中设置
-        - 每种策略返回的字段不同
-        """
         question = state["question"]
-        strategy = settings.REWRITE_CONFIG["default_strategy"]
-        logger.info("正在重写问题，策略: %s", strategy)
-        
-        if strategy == "step_back":
-            # Step-back: 生成更抽象的问题
-            messages = STEP_BACK_PROMPT.format_messages(question=question)
-            response = self.llm.invoke(messages)
-            logger.info("Step-back 问题生成完成")
-            return {
-                "step_back_question": response.content,
-                "rewrite_strategy": "step_back",
-            }
-        
-        elif strategy == "hyde":
-            # HyDE: 生成假设文档
-            messages = HYDE_PROMPT.format_messages(question=question)
-            response = self.llm.invoke(messages)
-            logger.info("假设文档生成完成")
-            return {
-                "hypothetical_doc": response.content,
-                "rewrite_strategy": "hyde",
-            }
-        
-        else:
-            # Complex: 复杂查询重写
-            messages = COMPLEX_REWRITE_PROMPT.format_messages(question=question)
-            response = self.llm.invoke(messages)
-            logger.info("复杂查询重写完成")
-            return {
-                "rewrite_query": response.content,
-                "rewrite_strategy": "complex",
-            }
+        feedback = state.get("grade_feedback", "")
+        return rewrite_query(self.llm, question, feedback)
     
     async def retrieve_expanded(self, state: GraphState) -> dict:
         logger.info("开始二次检索，策略: %s", state.get("rewrite_strategy"))
         
+        # 根据策略选择查询
         if state["rewrite_strategy"] == "hyde" and state.get("hypothetical_doc"):
             query = state["hypothetical_doc"]
         elif state["rewrite_strategy"] == "step_back" and state.get("step_back_question"):
@@ -452,24 +261,32 @@ class RAGWorkflow:
         
         logger.info("二次检索返回 %d 条结果", len(results) if results else 0)
         
-        if not results:
-            logger.warning("未找到二次检索结果")
+        # 融合初次和二次检索结果
+        initial_results = state.get("initial_results") or []
+        merged_results = merge_retrieval_results(initial_results, results or [])
+        logger.info("融合初次 %d 条 + 二次 %d 条 = 去重后 %d 条",
+                     len(initial_results), len(results or []), len(merged_results))
+        
+        if not merged_results:
+            logger.warning("融合后无检索结果")
             return {
                 "expanded_results": [],
                 "context": "",
             }
         
+        # 获取父块用于 Auto-merging
         parent_ids = set()
-        for result in results:
+        for result in merged_results:
             if result.parent_id:
                 parent_ids.add(result.parent_id)
         
-        logger.debug("正在获取 %d 个父块（二次检索）", len(parent_ids))
-        parent_chunks = await self._get_parent_chunks_from_db(list(parent_ids))
+        logger.debug("正在获取 %d 个父块（融合检索）", len(parent_ids))
+        parent_chunks = await get_parent_chunks(self.chat_store, list(parent_ids))
         
-        merged_chunks = self.auto_merger.merge(results, parent_chunks)
-        logger.info("二次检索结果合并为 %d 个块", len(merged_chunks))
+        merged_chunks = auto_merge(merged_results, parent_chunks)
+        logger.info("融合结果合并为 %d 个块", len(merged_chunks))
         
+        # 截取最终上下文
         final_top_k = settings.RETRIEVAL_CONFIG["final_context_docs"]
         selected_chunks = merged_chunks[:final_top_k]
         
@@ -513,150 +330,6 @@ class RAGWorkflow:
         
         return {"answer": response.content}
     
-    async def _get_parent_chunks_from_db(self, chunk_ids: List[str]) -> dict:
-        """
-        从数据库获取父块并转换为 HierarchicalChunk
-        
-        将 ORM 模型转换为 Pydantic 模型，供 Auto-merger 使用。
-        
-        Args:
-            chunk_ids: 父块 ID 列表
-        
-        Returns:
-            {chunk_id: HierarchicalChunk} 字典
-        
-        注意：
-        - 如果 chunk_ids 为空，直接返回空字典
-        - 会自动处理空值和默认值
-        """
-        if not chunk_ids:
-            return {}
-        
-        orm_chunks = await self.chat_store.get_parent_chunks(chunk_ids)
-        
-        pydantic_chunks = {}
-        for chunk_id, orm_chunk in orm_chunks.items():
-            pydantic_chunks[chunk_id] = HierarchicalChunk(
-                chunk_id=orm_chunk.chunk_id,
-                content=orm_chunk.content,
-                chunk_level=ChunkLevel(orm_chunk.chunk_level),
-                parent_id=orm_chunk.parent_id,
-                child_ids=orm_chunk.child_ids or [],
-                metadata=orm_chunk.extra_data or {},
-            )
-        
-        return pydantic_chunks
-    
-    async def _build_history_context(self, session_id: str) -> Optional[str]:
-        """
-        构建对话历史上下文
-        
-        从数据库获取历史消息，并根据配置决定是否生成摘要。
-        使用混合记忆策略：最近消息完整保留，早期消息生成摘要。
-        
-        Args:
-            session_id: 会话 ID
-        
-        Returns:
-            格式化的对话历史上下文字符串，如果无历史或功能未启用则返回 None
-        
-        注意：
-        - 如果 MEMORY_CONFIG.enabled 为 False，直接返回 None
-        - 会排除当前轮次的用户消息（最后一条）
-        - 如果消息数较少，直接返回完整历史
-        - 如果消息数较多，早期消息会生成摘要以节省 Token
-        """
-        if not settings.MEMORY_CONFIG["enabled"]:
-            return None
-        
-        max_history = settings.MEMORY_CONFIG["max_history_messages"]
-        recent_count = settings.MEMORY_CONFIG["recent_messages"]
-        use_summary = settings.MEMORY_CONFIG["use_summary"]
-        
-        messages = await self.chat_store.get_session_messages(session_id, limit=max_history)
-        
-        logger.info("获取到 %d 条历史消息（session_id: %s）", len(messages) if messages else 0, session_id[:8])
-        
-        if not messages or len(messages) <= 1:
-            logger.info("历史消息不足，跳过对话记忆")
-            return None
-        
-        messages = messages[:-1]
-        
-        if len(messages) <= recent_count:
-            return self._format_messages(messages)
-        
-        recent_messages = messages[-recent_count:]
-        older_messages = messages[:-recent_count]
-        
-        history_context = ""
-        
-        if use_summary and len(older_messages) >= settings.MEMORY_CONFIG["summary_threshold"]:
-            summary = await self._generate_conversation_summary(older_messages)
-            history_context += f"[早期对话摘要]\n{summary}\n\n"
-        else:
-            history_context += "[早期对话]\n"
-            history_context += self._format_messages(older_messages)
-            history_context += "\n\n"
-        
-        history_context += "[最近对话]\n"
-        history_context += self._format_messages(recent_messages)
-        
-        logger.info("构建对话历史上下文，消息数: %d", len(messages))
-        
-        return history_context
-    
-    async def _generate_conversation_summary(self, messages: List) -> str:
-        """
-        生成对话摘要
-        
-        使用 LLM 将早期对话历史压缩成简洁的摘要，保留关键信息。
-        
-        Args:
-            messages: 历史消息列表
-        
-        Returns:
-            对话摘要字符串
-        
-        注意：
-        - 如果摘要生成失败，会降级返回最近 4 条消息
-        - 使用异步调用避免阻塞
-        """
-        formatted_conversation = self._format_messages(messages)
-        
-        messages_for_summary = [
-            SystemMessage(content="你是一个对话摘要专家。请将以下对话历史压缩成简洁的摘要，保留关键信息。"),
-            HumanMessage(content=f"对话历史：\n{formatted_conversation}\n\n请生成对话摘要："),
-        ]
-        
-        try:
-            response = await self.llm.ainvoke(messages_for_summary)
-            summary = response.content
-            logger.info("生成对话摘要，长度: %d 字符", len(summary))
-            return summary
-        except Exception as e:
-            logger.warning("生成对话摘要失败: %s", str(e))
-            return self._format_messages(messages[-4:])
-    
-    def _format_messages(self, messages: List) -> str:
-        """
-        格式化消息列表为可读文本
-        
-        将消息对象转换为 "角色: 内容" 的格式。
-        
-        Args:
-            messages: 消息对象列表
-        
-        Returns:
-            格式化后的消息字符串
-        """
-        formatted_lines = []
-        for msg in messages:
-            role_label = "用户" if msg.role == "user" else "助手"
-            formatted_lines.append(f"{role_label}: {msg.content}")
-        
-        return "\n".join(formatted_lines)
-    
     async def invoke(self, question: str, session_id: Optional[str] = None) -> dict:
         logger.info("工作流被调用，问题: %s", question[:50])
         
@@ -672,7 +345,10 @@ class RAGWorkflow:
             content=question,
         )
         
-        history_task = asyncio.create_task(self._build_history_context(session_id))
+        # 异步构建对话历史上下文
+        history_task = asyncio.create_task(
+            build_history_context(self.chat_store, self.llm, session_id)
+        )
         
         initial_state = {
             "question": question,
@@ -723,7 +399,10 @@ class RAGWorkflow:
             content=question,
         )
         
-        history_task = asyncio.create_task(self._build_history_context(session_id))
+        # 异步构建对话历史上下文
+        history_task = asyncio.create_task(
+            build_history_context(self.chat_store, self.llm, session_id)
+        )
         
         initial_state = {
             "question": question,
@@ -778,18 +457,7 @@ class RAGWorkflow:
             }
     
     def _extract_node_summary(self, node_name: str, node_output: Dict) -> Dict:
-        """
-        提取节点输出的摘要信息，用于前端展示
-        
-        根据不同节点类型，提取关键信息，避免返回大量原始数据。
-        
-        Args:
-            node_name: 节点名称
-            node_output: 节点输出数据
-        
-        Returns:
-            摘要字典
-        """
+        """提取节点输出的摘要信息，用于前端展示"""
         if node_name == "classify_intent":
             return {
                 "is_chitchat": node_output.get("is_chitchat", False),
@@ -814,6 +482,7 @@ class RAGWorkflow:
                     "relevance": getattr(grade, "relevance", "unknown"),
                     "confidence": getattr(grade, "confidence", 0),
                     "reason": getattr(grade, "reason", ""),
+                    "has_feedback": bool(node_output.get("grade_feedback")),
                 }
             return {"relevance": "unknown"}
         
@@ -821,7 +490,8 @@ class RAGWorkflow:
             return {
                 "strategy": node_output.get("rewrite_strategy"),
                 "rewritten_query": (node_output.get("rewrite_query") or 
-                                   node_output.get("step_back_question") or "")[:100],
+                                   node_output.get("step_back_question") or
+                                   node_output.get("hypothetical_doc", "")[:100])[:100],
             }
         
         elif node_name == "retrieve_expanded":

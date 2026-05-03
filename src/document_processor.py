@@ -8,7 +8,7 @@
 
 使用 LangChain 的 RecursiveCharacterTextSplitter 进行递归字符分块
 """
-import uuid
+import hashlib
 import os
 from pathlib import Path
 from typing import List, Dict, Any, Union
@@ -64,6 +64,11 @@ class DocumentProcessor:
                 separators=["\n", "。", "！", "？", "；", "，", " "],
             ),
         }
+    
+    def _generate_doc_id(self, file_path: Union[str, Path]) -> str:
+        file_path = Path(file_path)
+        stem = file_path.stem
+        return hashlib.md5(stem.encode("utf-8")).hexdigest()[:12]
     
     def load(self, file_path: Union[str, Path]) -> List[Document]:
         """
@@ -140,7 +145,8 @@ class DocumentProcessor:
             }
         
         注意：
-        - 每个块都有唯一的 chunk_id（UUID）
+        - chunk_id 格式：{doc_id}_L1_{n} / {doc_id}_L1_{n}_L2_{m} / {doc_id}_L1_{n}_L2_{m}_L3_{k}
+        - doc_id 由文件名生成（MD5 前 12 位）
         - L2 的 parent_id 指向 L1，L3 的 parent_id 指向 L2
         - L1/L2 块维护 child_ids 列表，用于追踪子块
         """
@@ -160,9 +166,9 @@ class DocumentProcessor:
         l2_chunks = []
         l3_chunks = []
         
-        for l1_doc in l1_docs:
-            l1_id = str(uuid.uuid4())
-            l1_meta = {**metadata, "chunk_level": "l1"}
+        for l1_idx, l1_doc in enumerate(l1_docs, start=1):
+            l1_id = f"{doc_id}_L1_{l1_idx}"
+            l1_meta = {**metadata, "chunk_level": "l1", "doc_id": doc_id}
             
             l1_chunk = HierarchicalChunk(
                 chunk_id=l1_id,
@@ -176,9 +182,9 @@ class DocumentProcessor:
             
             # 第二层：L2 中块（从 L1 分割）
             l2_docs = self.splitters["l2"].split_text(l1_doc)
-            for l2_doc in l2_docs:
-                l2_id = str(uuid.uuid4())
-                l2_meta = {**metadata, "chunk_level": "l2"}
+            for l2_idx, l2_doc in enumerate(l2_docs, start=1):
+                l2_id = f"{doc_id}_L1_{l1_idx}_L2_{l2_idx}"
+                l2_meta = {**metadata, "chunk_level": "l2", "doc_id": doc_id}
                 
                 l2_chunk = HierarchicalChunk(
                     chunk_id=l2_id,
@@ -193,9 +199,9 @@ class DocumentProcessor:
                 
                 # 第三层：L3 小块（从 L2 分割）
                 l3_docs = self.splitters["l3"].split_text(l2_doc)
-                for l3_doc in l3_docs:
-                    l3_id = str(uuid.uuid4())
-                    l3_meta = {**metadata, "chunk_level": "l3", "parent_l2_id": l2_id, "parent_l1_id": l1_id}
+                for l3_idx, l3_doc in enumerate(l3_docs, start=1):
+                    l3_id = f"{doc_id}_L1_{l1_idx}_L2_{l2_idx}_L3_{l3_idx}"
+                    l3_meta = {**metadata, "chunk_level": "l3", "doc_id": doc_id, "parent_l2_id": l2_id, "parent_l1_id": l1_id}
                     
                     l3_chunk = DocumentChunk(
                         chunk_id=l3_id,

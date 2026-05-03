@@ -176,3 +176,50 @@ CONVERSATION_SUMMARY_PROMPT = ChatPromptTemplate.from_messages([
 请生成对话摘要：""")
 ])
 
+
+# ==================== 策略选择 Prompt ====================
+# 用于根据用户问题自动选择最优的查询策略
+# 输入变量：question（用户问题）
+# 输出：策略名称（simple / step_back / hyde / complex_decompose）
+STRATEGY_SELECT_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", """你是一个查询策略选择专家。根据用户问题的特征，选择最合适的查询策略。
+
+可选策略：
+- simple：简单问题，直接检索即可
+- step_back：需要更广泛的背景知识，将问题抽象化
+- hyde：需要专业术语和领域知识，生成假设文档辅助检索
+- complex_decompose：复杂多方面问题，需要分解为子问题
+
+判断依据：
+- 问题简短明确 → simple
+- 问题涉及概念或原理，需要背景知识 → step_back
+- 问题涉及专业领域，需要术语匹配 → hyde
+- 问题包含多个方面或需要多步推理 → complex_decompose
+
+请只输出策略名称，不要输出其他内容。"""),
+    ("human", """用户问题：{question}
+
+请选择最合适的查询策略：""")
+])
+
+
+# ==================== 带反馈的重写 Prompt ====================
+# 用于根据检索反馈信息重写查询，提升检索效果
+# 输入变量：question（原始问题）, feedback（检索反馈信息）
+# 输出：重写后的查询
+FEEDBACK_REWRITE_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", """你是一个查询重写专家。根据检索反馈信息，优化用户的查询以获得更好的检索结果。
+
+重写原则：
+1. 保留原始问题的核心意图
+2. 根据反馈补充或调整关键词
+3. 使查询更加精确和具体
+4. 避免引入与原问题无关的内容"""),
+    ("human", """原始问题：{question}
+
+检索反馈：
+{feedback}
+
+请根据反馈信息重写查询：""")
+])
+

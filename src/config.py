@@ -145,7 +145,7 @@ class Settings:
     # 控制自动合并策略的参数
     AUTO_MERGE_CONFIG: dict = {
         # 合并阈值：同一父块下命中的子块数量达到此值时触发合并
-        "merge_threshold": int(os.getenv("MERGE_THRESHOLD", "3")),
+        "merge_threshold": int(os.getenv("MERGE_THRESHOLD", "2")),
         # 合并目标层级：合并到哪一层级（l1 或 l2）
         "target_level": os.getenv("MERGE_TARGET_LEVEL", "l1"),
     }
