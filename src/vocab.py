@@ -14,7 +14,7 @@ import jieba
 import json
 import math
 from typing import List, Dict, Optional
-from collections import defaultdict
+from collections import defaultdict, Counter
 from src.config import settings
 
 
@@ -43,6 +43,7 @@ class VocabManager:
         self.total_docs: int = 0
         self.avgdl: float = 0.0  # 平均文档长度
         self.doc_lengths: List[int] = []
+        self.doc_tokens: List[List[str]] = []  # 保存每个文档的分词结果，用于构建索引时计算 BM25
         self._load_vocab()
     
     def _load_vocab(self):
@@ -63,11 +64,13 @@ class VocabManager:
                 self.total_docs = data.get("total_docs", 0)
                 self.doc_lengths = data.get("doc_lengths", [])
                 self.avgdl = data.get("avgdl", 0.0)
+                self.doc_tokens = data.get("doc_tokens", [])
         except FileNotFoundError:
             self.vocab = {}
             self.total_docs = 0
             self.doc_lengths = []
             self.avgdl = 0.0
+            self.doc_tokens = []
     
     def save_vocab(self):
         """
@@ -85,6 +88,7 @@ class VocabManager:
             "total_docs": self.total_docs,
             "doc_lengths": self.doc_lengths,
             "avgdl": self.avgdl,
+            "doc_tokens": self.doc_tokens,
         }
         os.makedirs(os.path.dirname(self.vocab_path), exist_ok=True)
         with open(self.vocab_path, "w", encoding="utf-8") as f:
@@ -118,9 +122,11 @@ class VocabManager:
         注意：
         - 只统计唯一词的出现（使用 set 去重）
         - 会自动更新平均文档长度
+        - 保存文档分词结果用于后续构建索引时计算 BM25
         """
         tokens = self.tokenize(text)
         self.doc_lengths.append(len(tokens))
+        self.doc_tokens.append(tokens)
         
         unique_tokens = set(tokens)
         for token in unique_tokens:
@@ -152,7 +158,7 @@ class VocabManager:
         
         注意：
         - 如果词的 DF 降为 0，会从词表中删除该词
-        - 如果未提供 index，默认删除最后一个文档长度
+        - 如果未提供 index，默认删除最后一个文档
         """
         tokens = self.tokenize(text)
         unique_tokens = set(tokens)
@@ -165,8 +171,10 @@ class VocabManager:
         
         if index is not None and 0 <= index < len(self.doc_lengths):
             self.doc_lengths.pop(index)
+            self.doc_tokens.pop(index)
         elif self.doc_lengths:
             self.doc_lengths.pop()
+            self.doc_tokens.pop()
         
         self.total_docs = max(0, self.total_docs - 1)
         self.avgdl = sum(self.doc_lengths) / len(self.doc_lengths) if self.doc_lengths else 0.0
@@ -185,68 +193,86 @@ class VocabManager:
         for text in texts:
             self.remove_document(text)
     
+    def _compute_idf(self, token: str) -> float:
+        """计算单个词的 IDF 值"""
+        df = self.vocab.get(token, 0)
+        return math.log(1 + (self.total_docs - df + 0.5) / (df + 0.5))
+    
+    def get_doc_sparse_vector(self, tokens: List[str], doc_len: int) -> Dict[str, float]:
+        """
+        计算文档的 BM25 稀疏向量（用于构建索引）
+        
+        使用 BM25 公式计算文档中每个词的权重：
+        BM25 = IDF * (TF * (k1 + 1)) / (TF + k1 * (1 - b + b * doc_len / avgdl))
+        
+        Args:
+            tokens: 文档分词结果
+            doc_len: 该文档的长度
+        
+        Returns:
+            BM25 稀疏向量字典 {词: BM25分数, ...}
+        """
+        token_freq = Counter(tokens)
+        k1 = 1.2
+        b = 0.75
+        avgdl = self.avgdl if self.avgdl > 0 else 1.0
+        
+        sparse_vector = {}
+        for token, freq in token_freq.items():
+            idf = self._compute_idf(token)
+            tf_part = (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * doc_len / avgdl))
+            sparse_vector[token] = idf * tf_part
+        
+        return sparse_vector
+    
+    def get_query_sparse_vector(self, text: str) -> Dict[str, float]:
+        """
+        计算查询的 BM25 稀疏向量（用于召回检索）
+        
+        查询通常不做长度归一化，直接用 IDF * TF。
+        
+        Args:
+            text: 查询文本
+        
+        Returns:
+            BM25 稀疏向量字典 {词: BM25分数, ...}
+        """
+        tokens = self.tokenize(text)
+        token_freq = Counter(tokens)
+        
+        sparse_vector = {}
+        for token, freq in token_freq.items():
+            idf = self._compute_idf(token)
+            sparse_vector[token] = idf * freq
+        
+        return sparse_vector
+    
     def get_sparse_vector(self, text: str) -> Dict[str, float]:
         """
-        计算文本的 BM25 稀疏向量
+        计算文本的 BM25 稀疏向量（兼容旧接口，默认按查询方式计算）
         
-        使用 BM25 公式计算文本中每个词的权重：
-        BM25 = IDF * (TF * (k1 + 1)) / (TF + k1 * (1 - b + b * doc_len / avgdl))
+        建议新代码明确使用 get_doc_sparse_vector 或 get_query_sparse_vector。
         
         Args:
             text: 输入文本
         
         Returns:
             BM25 稀疏向量字典 {词: BM25分数, ...}
-        
-        注意：
-        - k1: 控制词频饱和度，默认 1.2
-        - b: 控制文档长度归一化，默认 0.75
-        - 如果 avgdl 为 0，使用 1.0 作为默认值
         """
-        tokens = self.tokenize(text)
-        token_freq = defaultdict(int)
-        for token in tokens:
-            token_freq[token] += 1
-        
-        k1 = 1.2
-        b = 0.75
-        sparse_vector = {}
-        
-        doc_len = len(tokens)
-        
-        if self.avgdl == 0:
-            avgdl = 1.0
-        else:
-            avgdl = self.avgdl
-        
-        for token, freq in token_freq.items():
-            df = self.vocab.get(token, 0)
-            idf = math.log(1 + (self.total_docs - df + 0.5) / (df + 0.5))
-            
-            tf_part = (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * doc_len / avgdl))
-            
-            sparse_vector[token] = idf * tf_part
-        
-        return sparse_vector
+        return self.get_query_sparse_vector(text)
     
-    def get_milvus_sparse_vector(self, text: str) -> Dict[int, float]:
+    def get_doc_milvus_sparse_vector(self, tokens: List[str], doc_len: int) -> Dict[int, float]:
         """
-        计算 Milvus 兼容的 BM25 稀疏向量（整数索引 -> 分数）
-        
-        将词映射到词表中的整数索引，以兼容 Milvus 的 Sparse Vector 格式。
+        计算 Milvus 兼容的文档 BM25 稀疏向量（整数索引 -> 分数）
         
         Args:
-            text: 输入文本
+            tokens: 文档分词结果
+            doc_len: 该文档的长度
         
         Returns:
             Milvus 兼容的稀疏向量字典 {词索引: BM25分数, ...}
-        
-        注意：
-        - 只包含词表中存在的词
-        - 索引按词表中的顺序分配
         """
-        str_sparse = self.get_sparse_vector(text)
-        
+        str_sparse = self.get_doc_sparse_vector(tokens, doc_len)
         vocab_to_index = {token: idx for idx, token in enumerate(self.vocab.keys())}
         
         milvus_sparse = {}
@@ -255,6 +281,41 @@ class VocabManager:
                 milvus_sparse[vocab_to_index[token]] = score
         
         return milvus_sparse
+    
+    def get_query_milvus_sparse_vector(self, text: str) -> Dict[int, float]:
+        """
+        计算 Milvus 兼容的查询 BM25 稀疏向量（整数索引 -> 分数）
+        
+        Args:
+            text: 查询文本
+        
+        Returns:
+            Milvus 兼容的稀疏向量字典 {词索引: BM25分数, ...}
+        """
+        str_sparse = self.get_query_sparse_vector(text)
+        vocab_to_index = {token: idx for idx, token in enumerate(self.vocab.keys())}
+        
+        milvus_sparse = {}
+        for token, score in str_sparse.items():
+            if token in vocab_to_index:
+                milvus_sparse[vocab_to_index[token]] = score
+        
+        return milvus_sparse
+    
+    def get_milvus_sparse_vector(self, text: str) -> Dict[int, float]:
+        """
+        计算 Milvus 兼容的 BM25 稀疏向量（整数索引 -> 分数）
+        
+        兼容旧接口，默认按查询方式计算。
+        建议新代码明确使用 get_doc_milvus_sparse_vector 或 get_query_milvus_sparse_vector。
+        
+        Args:
+            text: 输入文本
+        
+        Returns:
+            Milvus 兼容的稀疏向量字典 {词索引: BM25分数, ...}
+        """
+        return self.get_query_milvus_sparse_vector(text)
     
     def get_vocab_size(self) -> int:
         """
