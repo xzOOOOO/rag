@@ -332,6 +332,7 @@ class DocumentIngestor:
         async with self.chat_store.async_session() as session:
             from sqlalchemy import text
             await session.execute(text("DELETE FROM document_chunks"))
+            await session.execute(text("DELETE FROM memories"))
             await session.execute(text("DELETE FROM chat_messages"))
             await session.execute(text("DELETE FROM chat_sessions"))
             await session.commit()

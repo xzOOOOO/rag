@@ -58,8 +58,10 @@ class EmbeddingService:
         
         注意：
         - 该方法是同步调用，会阻塞直到 API 返回
-        - 对于长文本，可能需要先进行分块处理
+        - 对于长文本，自动截断到 API 允许的最大长度
         """
+        if len(text) > 2048:
+            text = text[:2048]
         response = self.embedding_client.embeddings.create(
             model=settings.EMBEDDING_MODEL,
             input=text,

@@ -26,13 +26,12 @@ from src.auto_merge import merge as auto_merge
 from src.embedding_service import EmbeddingService
 from src.chat_store import ChatStore
 from src.query_rewriter import rewrite as rewrite_query
-from src.history_manager import build_history_context, process_conversation_to_memory, build_structured_memory_context
+from src.history_manager import process_conversation_to_memory, build_structured_memory_context
 from src.memory import StructuredMemoryManager
 from src.result_merger import merge_retrieval_results, get_parent_chunks
 from src.prompts import (
     GRADE_PROMPT,
     GENERATE_ANSWER_PROMPT,
-    GENERATE_WITH_HISTORY_PROMPT,
     MEMORY_CONTEXT_PROMPT,
 )
 from src.logger import setup_logger, get_logger
@@ -55,7 +54,6 @@ class GraphState(TypedDict):
     grade_feedback: Optional[str]
     
     context: Optional[str]
-    history_context: Optional[str]
     structured_memories: Optional[Dict]
     answer: Optional[str]
     
@@ -133,8 +131,8 @@ class RAGWorkflow:
         structured_llm = self.llm.with_structured_output(IntentClassifyResponse)
         
         messages = [
-            SystemMessage(content="你是一个意图分类专家。判断用户的问题是闲聊还是需要检索文档回答的专业问题。"),
-            HumanMessage(content=f"用户问题：{question}\n\n请判断意图类型。"),
+            SystemMessage(content="你是一个意图分类专家。判断用户的问题是闲聊还是需要检索文档回答的专业问题。请以JSON格式返回结果。"),
+            HumanMessage(content=f"用户问题：{question}\n\n请判断意图类型，以JSON格式返回。"),
         ]
         
         try:
@@ -306,7 +304,6 @@ class RAGWorkflow:
         question = state["question"]
         context = state["context"]
         structured_memories = state.get("structured_memories")
-        history_task = state.get("history_task")
 
         logger.info("正在生成答案，问题: %s", question[:50])
         logger.debug("上下文长度: %d 字符", len(context) if context else 0)
@@ -320,20 +317,6 @@ class RAGWorkflow:
                 context=context,
                 question=question,
             )
-        elif history_task:
-            history_context = await history_task
-            if history_context:
-                logger.debug("使用对话历史上下文，长度: %d 字符", len(history_context))
-                messages = GENERATE_WITH_HISTORY_PROMPT.format_messages(
-                    history=history_context,
-                    context=context,
-                    question=question,
-                )
-            else:
-                messages = GENERATE_ANSWER_PROMPT.format_messages(
-                    context=context,
-                    question=question,
-                )
         else:
             messages = GENERATE_ANSWER_PROMPT.format_messages(
                 context=context,
@@ -359,11 +342,6 @@ class RAGWorkflow:
             role="user",
             content=question,
         )
-        
-        # 异步构建对话历史上下文
-        history_task = asyncio.create_task(
-            build_history_context(self.chat_store, self.llm, session_id)
-        )
 
         structured_memories = None
         if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
@@ -374,7 +352,6 @@ class RAGWorkflow:
         initial_state = {
             "question": question,
             "session_id": session_id,
-            "history_task": history_task,
             "structured_memories": structured_memories,
         }
 
@@ -387,8 +364,6 @@ class RAGWorkflow:
             answer = result.get("answer", "")
             logger.info("RAG 工作流执行完成，答案长度: %d", len(answer) if answer else 0)
 
-        history_context = await history_task
-
         assistant_msg_id = await self.chat_store.add_message(
             session_id=session_id,
             role="assistant",
@@ -398,7 +373,6 @@ class RAGWorkflow:
                 "initial_results": len(result.get("initial_results", [])),
                 "expanded_results": len(result.get("expanded_results", [])),
                 "rewrite_strategy": result.get("rewrite_strategy"),
-                "has_history": history_context is not None,
                 "has_structured_memories": structured_memories is not None,
             },
         )
@@ -431,10 +405,6 @@ class RAGWorkflow:
             content=question,
         )
 
-        history_task = asyncio.create_task(
-            build_history_context(self.chat_store, self.llm, session_id)
-        )
-
         structured_memories = None
         if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
             structured_memories = await build_structured_memory_context(
@@ -444,7 +414,6 @@ class RAGWorkflow:
         initial_state = {
             "question": question,
             "session_id": session_id,
-            "history_task": history_task,
             "structured_memories": structured_memories,
         }
 
@@ -469,10 +438,7 @@ class RAGWorkflow:
                 answer = merged_state.get("answer", "")
                 logger.info("RAG 工作流执行完成（带追踪），答案长度: %d", len(answer) if answer else 0)
 
-            history_context = await history_task
-
             merged_state["session_id"] = session_id
-            merged_state["has_history"] = history_context is not None
 
             await self.chat_store.add_message(
                 session_id=session_id,
@@ -483,7 +449,6 @@ class RAGWorkflow:
                     "initial_results": len(merged_state.get("initial_results", [])),
                     "expanded_results": len(merged_state.get("expanded_results", [])),
                     "rewrite_strategy": merged_state.get("rewrite_strategy"),
-                    "has_history": history_context is not None,
                     "has_structured_memories": structured_memories is not None,
                 },
             )

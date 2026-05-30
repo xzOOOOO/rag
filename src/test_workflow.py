@@ -273,8 +273,8 @@ async def test_conversation_memory():
             print(f"助手: {answer}")
             
             metadata = result.get('metadata', {})
-            has_history = metadata.get('has_history', False)
-            print(f"\n[记忆状态] {'✅ 使用对话历史' if has_history else '⭕ 无历史记录'}")
+            has_memories = metadata.get('has_structured_memories', False)
+            print(f"\n[记忆状态] {'✅ 使用结构化记忆' if has_memories else '⭕ 无记忆记录'}")
         
         print(f"\n[初次召回结果数]: {len(result.get('initial_results', []))}")
         print(f"[二次召回结果数]: {len(result.get('expanded_results', []))}")
@@ -352,8 +352,8 @@ async def test_conversation_memory_with_trace():
                 print(f"{'─' * 50}")
                 
                 metadata = event['full_result']
-                has_history = metadata.get('has_history', False)
-                print(f"\n[记忆状态] {'✅ 使用对话历史' if has_history else '⭕ 无历史记录'}")
+                has_memories = metadata.get('has_structured_memories', False)
+                print(f"\n[记忆状态] {'✅ 使用结构化记忆' if has_memories else '⭕ 无记忆记录'}")
     
     print("\n\n✅ 带执行轨迹的对话记忆测试完成！")
 
@@ -376,7 +376,7 @@ async def main():
     print(f"Rerank 模型: {settings.DASHSCOPE_RERANK_MODEL}")
     print(f"Milvus URI: {settings.MILVUS_URI}")
     print(f"PostgreSQL: {settings.POSTGRES_HOST}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}")
-    print(f"对话记忆: {'✅ 已启用' if settings.MEMORY_CONFIG['enabled'] else '⭕ 未启用'}")
+    print(f"结构化记忆: {'✅ 已启用' if settings.STRUCTURED_MEMORY_CONFIG['enabled'] else '⭕ 未启用'}")
     print()
     
     try:
