@@ -181,6 +181,15 @@ class Settings:
         "max_history_messages": int(os.getenv("MEMORY_MAX_HISTORY", "20")),
     }
 
+    STRUCTURED_MEMORY_CONFIG: dict = {
+        "enabled": os.getenv("STRUCTURED_MEMORY_ENABLED", "true").lower() == "true",
+        "similarity_threshold": float(os.getenv("MEMORY_SIMILARITY_THRESHOLD", "0.85")),
+        "max_memories_per_session": int(os.getenv("MEMORY_MAX_PER_SESSION", "200")),
+        "retrieval_top_k": int(os.getenv("MEMORY_RETRIEVAL_TOP_K", "10")),
+        "extraction_min_messages": int(os.getenv("MEMORY_EXTRACTION_MIN_MESSAGES", "2")),
+        "milvus_collection": os.getenv("MEMORY_MILVUS_COLLECTION", "rag_memories"),
+    }
+
 
 # 创建全局配置实例，供整个系统使用
 settings = Settings()

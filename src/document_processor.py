@@ -160,6 +160,9 @@ class DocumentProcessor:
         if metadata is None:
             metadata = {"filename": Path(file_path).name}
         
+        # 生成文档 ID
+        doc_id = self._generate_doc_id(file_path)
+        
         # 第一层：L1 大块
         l1_docs = self.splitters["l1"].split_text(text)
         l1_chunks = []

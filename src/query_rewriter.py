@@ -11,6 +11,7 @@
 from langchain_openai import ChatOpenAI
 
 from src.config import settings
+from src.models import StrategySelectResponse
 from src.prompts import (
     STEP_BACK_PROMPT,
     HYDE_PROMPT,
@@ -26,14 +27,10 @@ logger = setup_logger("rag.rewriter")
 def _select_strategy(llm: ChatOpenAI, question: str, feedback: str) -> str:
     """根据问题和反馈动态选择重写策略"""
     try:
+        structured_llm = llm.with_structured_output(StrategySelectResponse)
         messages = STRATEGY_SELECT_PROMPT.format_messages(question=question)
-        response = llm.invoke(messages)
-        strategy = response.content.strip().lower()
-        
-        valid_strategies = {"simple", "step_back", "hyde", "complex_decompose"}
-        if strategy not in valid_strategies:
-            logger.warning("策略选择结果无效: %s，回退到默认策略", strategy)
-            return settings.REWRITE_CONFIG["default_strategy"]
+        result = structured_llm.invoke(messages)
+        strategy_raw = result.strategy
         
         strategy_map = {
             "simple": "simple",
@@ -41,7 +38,11 @@ def _select_strategy(llm: ChatOpenAI, question: str, feedback: str) -> str:
             "hyde": "hyde",
             "complex_decompose": "complex",
         }
-        return strategy_map[strategy]
+        mapped = strategy_map.get(strategy_raw)
+        if not mapped:
+            logger.warning("策略选择结果无效: %s，回退到默认策略", strategy_raw)
+            return settings.REWRITE_CONFIG["default_strategy"]
+        return mapped
     except Exception as e:
         logger.warning("策略选择失败: %s，回退到默认策略", str(e))
         return settings.REWRITE_CONFIG["default_strategy"]

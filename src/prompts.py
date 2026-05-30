@@ -223,3 +223,89 @@ FEEDBACK_REWRITE_PROMPT = ChatPromptTemplate.from_messages([
 请根据反馈信息重写查询：""")
 ])
 
+
+FACT_EXTRACTION_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", """你是一个对话事实提取专家。从对话中提取结构化的事实信息。
+
+提取规则：
+1. 只提取明确的、有价值的事实，忽略寒暄和废话
+2. 每个事实独立、完整，不依赖上下文也能理解
+3. 判断事实类型：
+   - semantic（语义记忆）：用户的偏好、习惯、身份、长期知识
+     例："用户是Python后端开发者"、"用户喜欢用LangChain"
+   - episodic（情景记忆）：具体的对话事件、时间点相关的事情
+     例："用户上周问了RAG优化的问题"、"用户正在搭建一个RAG系统"
+   - working（工作记忆）：当前对话的临时上下文、指代关系
+     例："用户说的'它'指的是Milvus向量数据库"
+4. 如果有明确的实体（人名、技术名、项目名），提取出来
+5. 如果没有有价值的事实，返回空列表
+
+请以 JSON 格式返回，格式如下：
+{{
+  "facts": [
+    {{
+      "content": "事实内容",
+      "memory_type": "semantic|episodic|working",
+      "entity": "相关实体（可选）",
+      "confidence": 0.9
+    }}
+  ]
+}}"""),
+    ("human", """对话内容：
+{conversation}
+
+请提取事实信息：""")
+])
+
+
+MEMORY_MERGE_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", """你是一个记忆合并专家。判断新事实和已有记忆的关系，做出合并决策。
+
+决策规则：
+- ADD：新事实是全新的信息，和已有记忆不冲突也不重复
+- UPDATE：新事实和已有记忆说的是同一件事，但新事实更新/更准确，需要更新内容
+- SKIP：新事实已被已有记忆完全覆盖，无需操作
+
+请以 JSON 格式返回：
+{{
+  "decision": "add|update|skip",
+  "updated_content": "如果是update，填写合并后的内容；否则为null"
+}}"""),
+    ("human", """已有记忆：{existing_memory}
+
+新事实：{new_fact}
+
+请做出合并决策：""")
+])
+
+
+MEMORY_CONTEXT_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", """你是一个专业的问答助手，具有结构化记忆能力。请根据记忆信息和检索到的上下文，准确回答用户的问题。
+
+用户记忆（按类型组织）：
+
+【用户偏好与知识】
+{semantic_memories}
+
+【对话事件记录】
+{episodic_memories}
+
+【当前对话上下文】
+{working_memories}
+
+检索到的文档上下文：
+{context}
+
+回答要求：
+1. 优先利用记忆中的用户偏好和知识来理解问题
+2. 结合对话事件记录理解问题的来龙去脉
+3. 利用当前上下文解析代词和指代
+4. 严格基于检索到的文档上下文回答
+5. 如果上下文中没有答案，请直接说"根据提供的资料无法回答"
+6. 保持对话的连贯性和一致性
+7. 使用中文回答"""),
+    ("human", """当前问题：{question}
+
+请结合记忆和上下文给出准确的回答。""")
+])
+

@@ -103,6 +103,25 @@ class DocumentChunkModel(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.now)
 
 
+class MemoryModel(Base):
+    __tablename__ = "memories"
+
+    memory_id = Column(String(255), primary_key=True)
+    session_id = Column(String(255), ForeignKey("chat_sessions.session_id"), nullable=False)
+    content = Column(Text, nullable=False)
+    memory_type = Column(String(50), nullable=False)
+    entity = Column(String(255), nullable=True)
+    source_message_ids = Column(JSON, nullable=True, default=list)
+    merged_count = Column(String(10), nullable=False, default="1")
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
+    updated_at = Column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now)
+
+    session = relationship("ChatSessionModel", back_populates="memories")
+
+
+ChatSessionModel.memories = relationship("MemoryModel", back_populates="session", cascade="all, delete-orphan")
+
+
 class ChatStore:
     """
     PostgreSQL 聊天历史和文档块管理类（ORM）
@@ -410,3 +429,74 @@ class ChatStore:
         """
         if self.engine:
             await self.engine.dispose()
+
+    async def add_memory(
+        self,
+        session_id: str,
+        content: str,
+        memory_type: str,
+        entity: Optional[str] = None,
+        source_message_ids: Optional[List[str]] = None,
+    ) -> str:
+        memory_id = str(uuid.uuid4())
+        now = datetime.now()
+
+        async with self.async_session() as session:
+            memory = MemoryModel(
+                memory_id=memory_id,
+                session_id=session_id,
+                content=content,
+                memory_type=memory_type,
+                entity=entity,
+                source_message_ids=source_message_ids or [],
+                merged_count="1",
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(memory)
+            await session.commit()
+
+        return memory_id
+
+    async def get_session_memories(
+        self,
+        session_id: str,
+        memory_type: Optional[str] = None,
+        limit: int = 100,
+    ) -> List:
+        async with self.async_session() as session:
+            stmt = (
+                select(MemoryModel)
+                .where(MemoryModel.session_id == session_id)
+                .order_by(MemoryModel.updated_at.desc())
+                .limit(limit)
+            )
+            if memory_type:
+                stmt = stmt.where(MemoryModel.memory_type == memory_type)
+            result = await session.execute(stmt)
+            return result.scalars().all()
+
+    async def update_memory(self, memory_id: str, content: str, merged_count: int):
+        async with self.async_session() as session:
+            memory = await session.get(MemoryModel, memory_id)
+            if memory:
+                memory.content = content
+                memory.merged_count = str(merged_count)
+                memory.updated_at = datetime.now()
+                await session.commit()
+
+    async def delete_memory(self, memory_id: str):
+        async with self.async_session() as session:
+            memory = await session.get(MemoryModel, memory_id)
+            if memory:
+                await session.delete(memory)
+                await session.commit()
+
+    async def delete_session_memories(self, session_id: str):
+        async with self.async_session() as session:
+            result = await session.execute(
+                select(MemoryModel).where(MemoryModel.session_id == session_id)
+            )
+            for row in result.scalars().all():
+                await session.delete(row)
+            await session.commit()

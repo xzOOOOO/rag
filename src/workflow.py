@@ -20,18 +20,20 @@ import json
 import asyncio
 
 from src.config import settings
-from src.models import RetrievalResult, GradeResponse, HierarchicalChunk, ChunkLevel
+from src.models import RetrievalResult, GradeResponse, HierarchicalChunk, ChunkLevel, IntentClassifyResponse
 from src.retriever import Retriever
 from src.auto_merge import merge as auto_merge
 from src.embedding_service import EmbeddingService
 from src.chat_store import ChatStore
 from src.query_rewriter import rewrite as rewrite_query
-from src.history_manager import build_history_context
+from src.history_manager import build_history_context, process_conversation_to_memory, build_structured_memory_context
+from src.memory import StructuredMemoryManager
 from src.result_merger import merge_retrieval_results, get_parent_chunks
 from src.prompts import (
     GRADE_PROMPT,
     GENERATE_ANSWER_PROMPT,
     GENERATE_WITH_HISTORY_PROMPT,
+    MEMORY_CONTEXT_PROMPT,
 )
 from src.logger import setup_logger, get_logger
 
@@ -54,6 +56,7 @@ class GraphState(TypedDict):
     
     context: Optional[str]
     history_context: Optional[str]
+    structured_memories: Optional[Dict]
     answer: Optional[str]
     
     rewrite_strategy: Optional[str]
@@ -76,7 +79,9 @@ class RAGWorkflow:
             openai_api_base=settings.OPENAI_BASE_URL,
             temperature=0,
         )
-        
+
+        self.memory_manager = StructuredMemoryManager(self.llm, self.chat_store)
+
         self.app = self._build_graph()
         logger.info("RAGWorkflow 初始化成功")
     
@@ -125,20 +130,20 @@ class RAGWorkflow:
         question = state["question"]
         logger.info("正在分类意图，问题: %s", question[:50])
         
+        structured_llm = self.llm.with_structured_output(IntentClassifyResponse)
+        
         messages = [
-            SystemMessage(content="你是一个意图分类专家。判断用户的问题是闲聊还是需要检索文档回答的专业问题。返回 JSON：{\"is_chitchat\": true/false, \"reason\": \"理由\"}"),
+            SystemMessage(content="你是一个意图分类专家。判断用户的问题是闲聊还是需要检索文档回答的专业问题。"),
             HumanMessage(content=f"用户问题：{question}\n\n请判断意图类型。"),
         ]
         
-        response = self.llm.invoke(messages)
-        
         try:
-            result = json.loads(response.content)
-            is_chitchat = result.get("is_chitchat", False)
-            logger.info("意图分类结果: 闲聊=%s", is_chitchat)
-        except:
+            result = structured_llm.invoke(messages)
+            is_chitchat = result.is_chitchat
+            logger.info("意图分类结果: 闲聊=%s, 理由=%s", is_chitchat, result.reason)
+        except Exception as e:
             is_chitchat = False
-            logger.warning("意图 JSON 解析失败，默认为 RAG 问题")
+            logger.warning("意图分类结构化输出失败: %s，默认为 RAG 问题", str(e))
         
         return {"is_chitchat": is_chitchat}
     
@@ -300,12 +305,22 @@ class RAGWorkflow:
     async def generate_answer(self, state: GraphState) -> dict:
         question = state["question"]
         context = state["context"]
+        structured_memories = state.get("structured_memories")
         history_task = state.get("history_task")
-        
+
         logger.info("正在生成答案，问题: %s", question[:50])
         logger.debug("上下文长度: %d 字符", len(context) if context else 0)
-        
-        if history_task:
+
+        if structured_memories and settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
+            logger.debug("使用结构化记忆上下文")
+            messages = MEMORY_CONTEXT_PROMPT.format_messages(
+                semantic_memories=structured_memories.get("semantic_memories", "（无）"),
+                episodic_memories=structured_memories.get("episodic_memories", "（无）"),
+                working_memories=structured_memories.get("working_memories", "（无）"),
+                context=context,
+                question=question,
+            )
+        elif history_task:
             history_context = await history_task
             if history_context:
                 logger.debug("使用对话历史上下文，长度: %d 字符", len(history_context))
@@ -324,21 +339,21 @@ class RAGWorkflow:
                 context=context,
                 question=question,
             )
-        
+
         response = await self.llm.ainvoke(messages)
         logger.info("答案生成完成，长度: %d 字符", len(response.content))
-        
+
         return {"answer": response.content}
     
     async def invoke(self, question: str, session_id: Optional[str] = None) -> dict:
         logger.info("工作流被调用，问题: %s", question[:50])
-        
+
         await self.chat_store.create_tables()
-        
+
         if not session_id:
             session_id = await self.chat_store.create_session(title=question[:30])
             logger.info("创建新会话: %s", session_id)
-        
+
         await self.chat_store.add_message(
             session_id=session_id,
             role="user",
@@ -349,25 +364,32 @@ class RAGWorkflow:
         history_task = asyncio.create_task(
             build_history_context(self.chat_store, self.llm, session_id)
         )
-        
+
+        structured_memories = None
+        if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
+            structured_memories = await build_structured_memory_context(
+                self.memory_manager, session_id, question,
+            )
+
         initial_state = {
             "question": question,
             "session_id": session_id,
             "history_task": history_task,
+            "structured_memories": structured_memories,
         }
-        
+
         result = await self.app.ainvoke(initial_state)
-        
+
         if result.get("is_chitchat"):
             answer = result.get("chitchat_answer", "")
             logger.info("闲聊工作流执行完成")
         else:
             answer = result.get("answer", "")
             logger.info("RAG 工作流执行完成，答案长度: %d", len(answer) if answer else 0)
-        
+
         history_context = await history_task
-        
-        await self.chat_store.add_message(
+
+        assistant_msg_id = await self.chat_store.add_message(
             session_id=session_id,
             role="assistant",
             content=answer,
@@ -377,39 +399,55 @@ class RAGWorkflow:
                 "expanded_results": len(result.get("expanded_results", [])),
                 "rewrite_strategy": result.get("rewrite_strategy"),
                 "has_history": history_context is not None,
+                "has_structured_memories": structured_memories is not None,
             },
         )
-        
+
+        if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
+            messages = await self.chat_store.get_session_messages(session_id, limit=4)
+            msg_ids = [m.message_id for m in messages]
+            asyncio.create_task(
+                process_conversation_to_memory(
+                    self.memory_manager, session_id, messages, msg_ids,
+                )
+            )
+
         return result
     
     async def invoke_with_trace(
         self, question: str, session_id: Optional[str] = None
     ) -> AsyncGenerator[Dict, None]:
         logger.info("工作流被调用（带追踪），问题: %s", question[:50])
-        
+
         await self.chat_store.create_tables()
-        
+
         if not session_id:
             session_id = await self.chat_store.create_session(title=question[:30])
             logger.info("为追踪创建新会话: %s", session_id)
-        
+
         await self.chat_store.add_message(
             session_id=session_id,
             role="user",
             content=question,
         )
-        
-        # 异步构建对话历史上下文
+
         history_task = asyncio.create_task(
             build_history_context(self.chat_store, self.llm, session_id)
         )
-        
+
+        structured_memories = None
+        if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
+            structured_memories = await build_structured_memory_context(
+                self.memory_manager, session_id, question,
+            )
+
         initial_state = {
             "question": question,
             "session_id": session_id,
             "history_task": history_task,
+            "structured_memories": structured_memories,
         }
-        
+
         final_result = None
         merged_state = {}
         async for chunk in self.app.astream(initial_state):
@@ -422,7 +460,7 @@ class RAGWorkflow:
                 }
                 merged_state.update(node_output)
                 final_result = chunk
-        
+
         if final_result:
             if merged_state.get("is_chitchat"):
                 answer = merged_state.get("chitchat_answer", "")
@@ -430,13 +468,12 @@ class RAGWorkflow:
             else:
                 answer = merged_state.get("answer", "")
                 logger.info("RAG 工作流执行完成（带追踪），答案长度: %d", len(answer) if answer else 0)
-            
+
             history_context = await history_task
-            
-            # 注入 session_id 和 has_history 到返回结果中
+
             merged_state["session_id"] = session_id
             merged_state["has_history"] = history_context is not None
-            
+
             await self.chat_store.add_message(
                 session_id=session_id,
                 role="assistant",
@@ -447,9 +484,19 @@ class RAGWorkflow:
                     "expanded_results": len(merged_state.get("expanded_results", [])),
                     "rewrite_strategy": merged_state.get("rewrite_strategy"),
                     "has_history": history_context is not None,
+                    "has_structured_memories": structured_memories is not None,
                 },
             )
-            
+
+            if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
+                messages = await self.chat_store.get_session_messages(session_id, limit=4)
+                msg_ids = [m.message_id for m in messages]
+                asyncio.create_task(
+                    process_conversation_to_memory(
+                        self.memory_manager, session_id, messages, msg_ids,
+                    )
+                )
+
             yield {
                 "type": "final_result",
                 "answer": answer,

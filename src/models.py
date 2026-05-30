@@ -199,3 +199,61 @@ class ChatSession(BaseModel):
     title: str = Field(..., description="会话标题")
     created_at: str = Field(..., description="创建时间")
     updated_at: str = Field(..., description="更新时间")
+
+
+class MemoryType(str, Enum):
+    SEMANTIC = "semantic" #语义记忆：用户偏好、长期知识
+    EPISODIC = "episodic" #情景记忆：最近事件、上下文
+    WORKING = "working" #工作记忆：当前任务、上下文
+
+
+class ExtractedFact(BaseModel):
+    content: str = Field(..., description="提取的事实内容")
+    memory_type: MemoryType = Field(..., description="记忆类型")
+    entity: Optional[str] = Field(None, description="相关实体")
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="置信度")
+
+
+class FactExtractionResult(BaseModel):
+    facts: List[ExtractedFact] = Field(default_factory=list, description="提取的事实列表")
+
+
+class Memory(BaseModel):
+    memory_id: str = Field(..., description="记忆唯一ID")
+    session_id: str = Field(..., description="会话ID")
+    content: str = Field(..., description="记忆内容")
+    memory_type: MemoryType = Field(..., description="记忆类型")
+    entity: Optional[str] = Field(None, description="相关实体")
+    dense_vector: Optional[List[float]] = Field(None, description="Dense向量")
+    source_message_ids: List[str] = Field(default_factory=list, description="来源消息ID")
+    merged_count: int = Field(default=1, description="合并次数")
+    created_at: str = Field(..., description="创建时间")
+    updated_at: str = Field(..., description="更新时间")
+
+
+class MemoryMergeDecision(str, Enum):
+    ADD = "add"
+    UPDATE = "update"
+    SKIP = "skip"
+
+
+class IntentClassifyResponse(BaseModel):
+    is_chitchat: bool = Field(..., description="是否为闲聊")
+    reason: str = Field(default="", description="分类理由")
+
+
+class StrategySelectResponse(BaseModel):
+    strategy: Literal["simple", "step_back", "hyde", "complex_decompose"] = Field(
+        ..., description="选择的查询策略"
+    )
+
+
+class MemoryMergeLLMResponse(BaseModel):
+    decision: MemoryMergeDecision = Field(..., description="合并决策")
+    updated_content: Optional[str] = Field(None, description="更新后的内容（仅update时需要）")
+
+
+class MemoryMergeResult(BaseModel):
+    decision: MemoryMergeDecision = Field(..., description="合并决策")
+    existing_memory_id: Optional[str] = Field(None, description="被更新的已有记忆ID")
+    updated_content: Optional[str] = Field(None, description="更新后的内容")
