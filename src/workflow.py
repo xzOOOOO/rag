@@ -128,11 +128,17 @@ class RAGWorkflow:
         question = state["question"]
         logger.info("正在分类意图，问题: %s", question[:50])
         
-        structured_llm = self.llm.with_structured_output(IntentClassifyResponse)
+        structured_llm = self.llm.with_structured_output(IntentClassifyResponse, method="json_mode")
         
         messages = [
-            SystemMessage(content="你是一个意图分类专家。判断用户的问题是闲聊还是需要检索文档回答的专业问题。请以JSON格式返回结果。"),
-            HumanMessage(content=f"用户问题：{question}\n\n请判断意图类型，以JSON格式返回。"),
+            SystemMessage(content=(
+                "你是一个意图分类专家。判断用户的问题是闲聊还是需要检索文档回答的专业问题。\n"
+                "你必须返回一个包含以下字段的JSON对象：\n"
+                "- is_chitchat: 布尔值，true表示闲聊，false表示需要检索文档的专业问题\n"
+                "- reason: 字符串，简短说明分类理由\n"
+                "示例输出：{\"is_chitchat\": true, \"reason\": \"用户在打招呼\"}"
+            )),
+            HumanMessage(content=f"用户问题：{question}\n\n请判断这是闲聊还是专业问题，返回包含is_chitchat和reason字段的JSON。"),
         ]
         
         try:
@@ -209,24 +215,44 @@ class RAGWorkflow:
         question = state["question"]
         context = state["context"]
         logger.info("正在对文档进行相关性打分，问题: %s", question[:50])
-        
-        structured_llm = self.llm.with_structured_output(GradeResponse)
-        
+
+        if not context or not context.strip():
+            logger.warning("上下文为空，默认判定为不相关")
+            grade_result = GradeResponse(relevance="no", confidence=0.0, reason="检索结果为空")
+            return {"grade_result": grade_result, "grade_feedback": "检索结果为空"}
+
         messages = GRADE_PROMPT.format_messages(
             question=question,
             document=context,
         )
-        
-        grade_result = structured_llm.invoke(messages)
+
+        try:
+            structured_llm = self.llm.with_structured_output(GradeResponse, method="json_mode")
+            grade_result = structured_llm.invoke(messages)
+        except Exception as e:
+            logger.warning("结构化输出失败: %s，回退到手动解析", e)
+            raw_response = self.llm.invoke(messages).content
+            grade_result = self._parse_grade_response(raw_response)
+
         logger.info("打分结果: 相关性=%s, 置信度=%s", grade_result.relevance, grade_result.confidence)
-        
-        # 不相关时提取反馈信息
+
         grade_feedback = ""
         if grade_result.relevance == "no":
             grade_feedback = grade_result.reason
             logger.info("打分反馈: %s", grade_feedback)
-        
+
         return {"grade_result": grade_result, "grade_feedback": grade_feedback}
+
+    def _parse_grade_response(self, raw: str) -> GradeResponse:
+        import re
+        try:
+            match = re.search(r'\{[^{}]*\}', raw, re.DOTALL)
+            if match:
+                data = json.loads(match.group())
+                return GradeResponse(**data)
+        except (json.JSONDecodeError, Exception) as e:
+            logger.warning("手动解析也失败: %s，默认判定为不相关", e)
+        return GradeResponse(relevance="no", confidence=0.0, reason="LLM 输出解析失败")
     
     def route_after_grading(self, state: GraphState) -> Literal["generate", "rewrite"]:
         if state["grade_result"].relevance == "yes":

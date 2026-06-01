@@ -27,7 +27,7 @@ logger = setup_logger("rag.rewriter")
 def _select_strategy(llm: ChatOpenAI, question: str, feedback: str) -> str:
     """根据问题和反馈动态选择重写策略"""
     try:
-        structured_llm = llm.with_structured_output(StrategySelectResponse)
+        structured_llm = llm.with_structured_output(StrategySelectResponse, method="json_mode")
         messages = STRATEGY_SELECT_PROMPT.format_messages(question=question)
         result = structured_llm.invoke(messages)
         strategy_raw = result.strategy

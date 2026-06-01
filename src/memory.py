@@ -75,7 +75,7 @@ class FactExtractor:
             return FactExtractionResult()
 
         messages = FACT_EXTRACTION_PROMPT.format_messages(conversation=conversation)
-        structured_llm = self.llm.with_structured_output(FactExtractionResult)
+        structured_llm = self.llm.with_structured_output(FactExtractionResult, method="json_mode")
 
         try:
             result = structured_llm.invoke(messages)
@@ -180,7 +180,7 @@ class MemoryMerger:
             existing_memory=best_memory.content,
             new_fact=new_fact.content,
         )
-        structured_llm = self.llm.with_structured_output(MemoryMergeLLMResponse)
+        structured_llm = self.llm.with_structured_output(MemoryMergeLLMResponse, method="json_mode")
 
         try:
             llm_result = await structured_llm.ainvoke(messages)

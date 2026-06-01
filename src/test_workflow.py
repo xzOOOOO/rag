@@ -25,22 +25,21 @@ from src.workflow import RAGWorkflow
 from src.chat_store import ChatStore
 
 
-async def test_ingest():
+async def test_ingest(clear_old_data: bool = True):
     """
     测试文档入库
     
     测试文档处理、分块和入库的完整流程。
-    包括清空旧数据、处理测试文档、入库等操作。
+    可选择是否清空旧数据。
+    
+    Args:
+        clear_old_data: 是否清空旧数据，默认 True
     
     测试内容：
     - 文档分块（L1/L2/L3 三级层次）
     - Milvus 向量入库
     - PostgreSQL 文档块存储
     - BM25 词表更新
-    
-    注意：
-    - 会清空所有旧数据，谨慎使用
-    - 使用固定的测试文本
     """
     print("=" * 50)
     print("测试：文档入库")
@@ -49,9 +48,12 @@ async def test_ingest():
     processor = DocumentProcessor()
     ingestor = DocumentIngestor()
     
-    print("\n0. 清空旧数据...")
-    await ingestor.clear_collection()
-    print("   已清空 Milvus、词表和 PostgreSQL")
+    if clear_old_data:
+        print("\n0. 清空旧数据...")
+        await ingestor.clear_collection()
+        print("   已清空 Milvus、词表和 PostgreSQL")
+    else:
+        print("\n0. 跳过清空旧数据，使用现有数据")
     
     print("\n1. 处理文档...")
     chunks = processor.process_document('../test/knowledge_base/sample.md', metadata={"filename": "test_ai_intro.txt", "document_id": "test_doc_001"})
@@ -363,7 +365,7 @@ async def main():
     主测试函数
     
     协调所有测试的执行顺序。
-    默认运行对话记忆测试，其他测试需要手动启用。
+    运行时可以选择是否清空旧数据并重新入库。
     
     注意：
     - 会打印系统配置信息
@@ -377,10 +379,28 @@ async def main():
     print(f"Milvus URI: {settings.MILVUS_URI}")
     print(f"PostgreSQL: {settings.POSTGRES_HOST}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}")
     print(f"结构化记忆: {'✅ 已启用' if settings.STRUCTURED_MEMORY_CONFIG['enabled'] else '⭕ 未启用'}")
+    
+    print("\n" + "=" * 50)
+    print("请选择数据模式：")
+    print("  [1] 清空旧数据 + 重新处理文档入库")
+    print("  [2] 使用当前已有数据（跳过入库）")
+    print("=" * 50)
+    
+    choice = input("请输入选项 (1/2，默认 2): ").strip()
+    
+    if choice == "1":
+        should_reingest = True
+    else:
+        should_reingest = False
+    
     print()
     
     try:
-        await test_ingest()
+        if should_reingest:
+            await test_ingest(clear_old_data=True)
+        else:
+            print("⏩ 跳过文档入库，使用现有数据\n")
+        
         # await test_rag_workflow_with_trace()
         await test_conversation_memory_with_trace()
         # await test_chitchat()
