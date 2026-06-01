@@ -263,3 +263,35 @@ MEMORY_CONTEXT_PROMPT = ChatPromptTemplate.from_messages([
 
 请结合记忆和上下文给出准确的回答。""")
 ])
+
+
+COREFERENCE_RESOLUTION_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", """你是一个指代消解专家。根据对话历史，将用户问题中的代词和指代表达替换为具体实体。
+
+规则：
+1. 只替换代词和指代表达（它、他、她、这个、那个、上面说的、刚才提到的、前者、后者等）
+2. 不要改变问题的原意和结构，只做指代替换
+3. 替换后的句子必须独立可理解，不需要上下文也能看懂
+4. 如果问题中没有指代，原样返回
+5. 如果对话历史不足以确定指代对象，原样返回
+
+你必须返回一个JSON对象，格式如下：
+{{
+  "needs_resolution": true/false,
+  "resolved_query": "消解后的问题",
+  "resolved_entities": ["消解出的实体1", "实体2"]
+}}
+
+字段说明：
+- needs_resolution: 是否进行了指代消解（有替换为true，没有为false）
+- resolved_query: 消解后的完整问题（无指代时等于原问题）
+- resolved_entities: 消解出的实体列表（如["Milvus"]），无则为空列表
+
+重要：只返回JSON对象，不要添加任何其他文字。"""),
+    ("human", """对话历史：
+{conversation_history}
+
+当前问题：{question}
+
+请进行指代消解，直接返回JSON对象。""")
+])

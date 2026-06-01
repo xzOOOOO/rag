@@ -20,19 +20,20 @@ import json
 import asyncio
 
 from src.config import settings
-from src.models import RetrievalResult, GradeResponse, HierarchicalChunk, ChunkLevel, IntentClassifyResponse
+from src.models import RetrievalResult, GradeResponse, HierarchicalChunk, ChunkLevel, IntentClassifyResponse, CoreferenceResolutionResult
 from src.retriever import Retriever
 from src.auto_merge import merge as auto_merge
 from src.embedding_service import EmbeddingService
 from src.chat_store import ChatStore
 from src.query_rewriter import rewrite as rewrite_query
-from src.history_manager import process_conversation_to_memory, build_structured_memory_context
+from src.history_manager import process_conversation_to_memory, build_structured_memory_context, format_messages
 from src.memory import StructuredMemoryManager
 from src.result_merger import merge_retrieval_results, get_parent_chunks
 from src.prompts import (
     GRADE_PROMPT,
     GENERATE_ANSWER_PROMPT,
     MEMORY_CONTEXT_PROMPT,
+    COREFERENCE_RESOLUTION_PROMPT,
 )
 from src.logger import setup_logger, get_logger
 
@@ -42,6 +43,7 @@ logger = setup_logger("rag.workflow")
 class GraphState(TypedDict):
     question: str
     session_id: Optional[str]
+    resolved_question: Optional[str]
     
     rewrite_query: Optional[str]
     step_back_question: Optional[str]
@@ -124,7 +126,7 @@ class RAGWorkflow:
         
         return workflow.compile()
     
-    def classify_intent(self, state: GraphState) -> dict:
+    async def classify_intent(self, state: GraphState) -> dict:
         question = state["question"]
         logger.info("正在分类意图，问题: %s", question[:50])
         
@@ -142,7 +144,7 @@ class RAGWorkflow:
         ]
         
         try:
-            result = structured_llm.invoke(messages)
+            result = await structured_llm.ainvoke(messages)
             is_chitchat = result.is_chitchat
             logger.info("意图分类结果: 闲聊=%s, 理由=%s", is_chitchat, result.reason)
         except Exception as e:
@@ -156,7 +158,7 @@ class RAGWorkflow:
             return "chitchat"
         return "rag"
     
-    def chitchat(self, state: GraphState) -> dict:
+    async def chitchat(self, state: GraphState) -> dict:
         question = state["question"]
         logger.info("处理闲聊问题: %s", question[:50])
         
@@ -165,54 +167,105 @@ class RAGWorkflow:
             HumanMessage(content=question),
         ]
         
-        response = self.llm.invoke(messages)
+        response = await self.llm.ainvoke(messages)
         logger.info("闲聊回复生成完成")
         
         return {"chitchat_answer": response.content}
     
+    async def _resolve_coreference(self, question: str, session_id: str) -> str:
+        COREF_INDICATORS = [
+            "它", "他", "她", "它们", "他们", "她们",
+            "这个", "那个", "这些", "那些","刚刚",
+            "上面", "刚才", "之前", "前面", "上文",
+            "前者", "后者", "该", "此",
+        ]
+
+        if not any(w in question for w in COREF_INDICATORS):
+            logger.debug("问题中无指代词，跳过指代消解")
+            return question
+
+        messages = await self.chat_store.get_session_messages(session_id, limit=6)
+        if not messages:
+            logger.debug("无对话历史，跳过指代消解")
+            return question
+
+        conversation_history = format_messages(messages)
+
+        prompt_messages = COREFERENCE_RESOLUTION_PROMPT.format_messages(
+            conversation_history=conversation_history,
+            question=question,
+        )
+
+        structured_llm = self.llm.with_structured_output(
+            CoreferenceResolutionResult, method="json_mode"
+        )
+
+        try:
+            result = await structured_llm.ainvoke(prompt_messages)
+            if result.needs_resolution and result.resolved_query:
+                logger.info(
+                    "指代消解: '%s' → '%s' (实体: %s)",
+                    question[:50],
+                    result.resolved_query[:50],
+                    result.resolved_entities,
+                )
+                return result.resolved_query
+            else:
+                logger.debug("LLM判断无需指代消解")
+                return question
+        except Exception as e:
+            logger.warning("指代消解失败，使用原始问题: %s", str(e))
+            return question
+    
     async def retrieve_initial(self, state: GraphState) -> dict:
-        query = state["question"]
-        logger.info("初次检索，查询: %s", query[:50])
-        
-        query_vectors = self.embedding_service.get_vectors(query)
-        
-        results = self.retriever.retrieve_documents(
-            query=query,
+        question = state["question"]
+        session_id = state.get("session_id")
+
+        search_query = await self._resolve_coreference(question, session_id) if session_id else question
+
+        logger.info("初次检索，原始问题: %s, 检索查询: %s", question[:50], search_query[:50])
+
+        query_vectors = await asyncio.to_thread(self.embedding_service.get_vectors, search_query)
+
+        results = await asyncio.to_thread(
+            self.retriever.retrieve_documents,
+            query=search_query,
             query_dense_vector=query_vectors["dense"],
             query_sparse_vector=query_vectors["sparse"],
         )
-        
+
         logger.info("初次检索返回 %d 条结果", len(results) if results else 0)
-        
+
         if not results:
             logger.warning("未找到初次检索结果")
             return {
                 "initial_results": results,
                 "context": "",
+                "resolved_question": search_query,
             }
-        
-        # 获取父块用于 Auto-merging
+
         parent_ids = set()
         for result in results:
             if result.parent_id:
                 parent_ids.add(result.parent_id)
-        
+
         logger.debug("正在获取 %d 个父块", len(parent_ids))
         parent_chunks = await get_parent_chunks(self.chat_store, list(parent_ids))
-        
+
         merged_chunks = auto_merge(results, parent_chunks)
         logger.info("合并为 %d 个块", len(merged_chunks))
-        
+
         context = "\n\n".join([chunk.content for chunk in merged_chunks])
         logger.info("构建上下文，长度: %d 字符", len(context))
-        
+
         return {
             "initial_results": results,
             "context": context,
+            "resolved_question": search_query,
         }
     
-    def grade_documents(self, state: GraphState) -> dict:
-        question = state["question"]
+    async def grade_documents(self, state: GraphState) -> dict:
+        question = state.get("resolved_question") or state["question"]
         context = state["context"]
         logger.info("正在对文档进行相关性打分，问题: %s", question[:50])
 
@@ -228,10 +281,10 @@ class RAGWorkflow:
 
         try:
             structured_llm = self.llm.with_structured_output(GradeResponse, method="json_mode")
-            grade_result = structured_llm.invoke(messages)
+            grade_result = await structured_llm.ainvoke(messages)
         except Exception as e:
             logger.warning("结构化输出失败: %s，回退到手动解析", e)
-            raw_response = self.llm.invoke(messages).content
+            raw_response = (await self.llm.ainvoke(messages)).content
             grade_result = self._parse_grade_response(raw_response)
 
         logger.info("打分结果: 相关性=%s, 置信度=%s", grade_result.relevance, grade_result.confidence)
@@ -260,10 +313,10 @@ class RAGWorkflow:
         else:
             return "rewrite"
     
-    def rewrite_question(self, state: GraphState) -> dict:
-        question = state["question"]
+    async def rewrite_question(self, state: GraphState) -> dict:
+        question = state.get("resolved_question") or state["question"]
         feedback = state.get("grade_feedback", "")
-        return rewrite_query(self.llm, question, feedback)
+        return await asyncio.to_thread(rewrite_query, self.llm, question, feedback)
     
     async def retrieve_expanded(self, state: GraphState) -> dict:
         logger.info("开始二次检索，策略: %s", state.get("rewrite_strategy"))
@@ -276,12 +329,13 @@ class RAGWorkflow:
         elif state.get("rewrite_query"):
             query = state["rewrite_query"]
         else:
-            query = state["question"]
+            query = state.get("resolved_question") or state["question"]
         
         logger.debug("二次检索查询: %s", query[:50])
-        query_vectors = self.embedding_service.get_vectors(query)
+        query_vectors = await asyncio.to_thread(self.embedding_service.get_vectors, query)
         
-        results = self.retriever.retrieve_documents(
+        results = await asyncio.to_thread(
+            self.retriever.retrieve_documents,
             query=query,
             query_dense_vector=query_vectors["dense"],
             query_sparse_vector=query_vectors["sparse"],
@@ -327,7 +381,7 @@ class RAGWorkflow:
         }
     
     async def generate_answer(self, state: GraphState) -> dict:
-        question = state["question"]
+        question = state.get("resolved_question") or state["question"]
         context = state["context"]
         structured_memories = state.get("structured_memories")
 

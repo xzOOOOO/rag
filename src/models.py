@@ -257,3 +257,9 @@ class MemoryMergeResult(BaseModel):
     decision: MemoryMergeDecision = Field(..., description="合并决策")
     existing_memory_id: Optional[str] = Field(None, description="被更新的已有记忆ID")
     updated_content: Optional[str] = Field(None, description="更新后的内容")
+
+
+class CoreferenceResolutionResult(BaseModel):
+    needs_resolution: bool = Field(..., description="是否需要指代消解")
+    resolved_query: str = Field(..., description="消解后的问题（无需消解时等于原问题）")
+    resolved_entities: List[str] = Field(default_factory=list, description="消解出的实体列表")
