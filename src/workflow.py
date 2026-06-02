@@ -18,6 +18,7 @@ from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 import json
 import asyncio
+import inspect
 
 from src.config import settings
 from src.models import RetrievalResult, GradeResponse, HierarchicalChunk, ChunkLevel, IntentClassifyResponse, CoreferenceResolutionResult
@@ -36,6 +37,18 @@ from src.prompts import (
     COREFERENCE_RESOLUTION_PROMPT,
 )
 from src.logger import setup_logger, get_logger
+from src.observability import (
+    add_trace_metadata,
+    create_trace,
+    elapsed_ms,
+    get_request_id,
+    get_trace,
+    record_span,
+    reset_trace,
+    set_trace,
+    start_timer,
+    summarize_trace,
+)
 
 logger = setup_logger("rag.workflow")
 
@@ -43,6 +56,7 @@ logger = setup_logger("rag.workflow")
 class GraphState(TypedDict):
     question: str
     session_id: Optional[str]
+    request_id: Optional[str]
     resolved_question: Optional[str]
     
     rewrite_query: Optional[str]
@@ -63,6 +77,7 @@ class GraphState(TypedDict):
     
     is_chitchat: bool
     chitchat_answer: Optional[str]
+    trace: Optional[Dict]
 
 
 class RAGWorkflow:
@@ -88,13 +103,13 @@ class RAGWorkflow:
     def _build_graph(self):
         workflow = StateGraph(GraphState)
         
-        workflow.add_node("classify_intent", self.classify_intent)
-        workflow.add_node("chitchat", self.chitchat)
-        workflow.add_node("retrieve_initial", self.retrieve_initial)
-        workflow.add_node("grade_documents", self.grade_documents)
-        workflow.add_node("rewrite_question", self.rewrite_question)
-        workflow.add_node("retrieve_expanded", self.retrieve_expanded)
-        workflow.add_node("generate_answer", self.generate_answer)
+        workflow.add_node("classify_intent", self._observe_node("classify_intent", self.classify_intent))
+        workflow.add_node("chitchat", self._observe_node("chitchat", self.chitchat))
+        workflow.add_node("retrieve_initial", self._observe_node("retrieve_initial", self.retrieve_initial))
+        workflow.add_node("grade_documents", self._observe_node("grade_documents", self.grade_documents))
+        workflow.add_node("rewrite_question", self._observe_node("rewrite_question", self.rewrite_question))
+        workflow.add_node("retrieve_expanded", self._observe_node("retrieve_expanded", self.retrieve_expanded))
+        workflow.add_node("generate_answer", self._observe_node("generate_answer", self.generate_answer))
         
         workflow.set_entry_point("classify_intent")
         
@@ -125,6 +140,58 @@ class RAGWorkflow:
         workflow.add_edge("generate_answer", END)
         
         return workflow.compile()
+
+    def _observe_node(self, node_name: str, func):
+        """
+        节点观测装饰器：自动为工作流节点记录执行耗时和摘要
+
+        原理：
+        1. 在节点执行前启动计时器
+        2. 节点执行完成后，计算耗时并提取关键摘要信息
+        3. 用 record_span 记录到当前 trace 中
+        4. 如果节点抛出异常，记录错误状态
+
+        参数：
+            node_name: 节点名称，比如 "classify_intent"、"retrieve_initial"
+            func: 原始的节点执行函数
+
+        返回：
+            包装后的观测函数
+        """
+        async def observed(state: GraphState) -> dict:
+            # 启动计时器，记录节点开始时间
+            started_at = start_timer()
+            try:
+                # 执行原始节点函数
+                result = func(state)
+                # 如果结果是协程（async 函数），等待它完成
+                if inspect.isawaitable(result):
+                    result = await result
+
+                # 计算节点执行耗时
+                duration_ms = elapsed_ms(started_at)
+                # 提取节点输出的摘要信息（比如检索结果数量、相关性分数等）
+                summary = self._extract_node_summary(node_name, result or {})
+                # 记录 span，名称格式为 "workflow.节点名"
+                record_span(
+                    f"workflow.{node_name}",
+                    duration_ms,
+                    node=node_name,
+                    **summary,
+                )
+                return result
+            except Exception as e:
+                # 节点执行异常时，记录错误 span
+                record_span(
+                    f"workflow.{node_name}",
+                    elapsed_ms(started_at),
+                    status="error",  # 标记为错误状态
+                    node=node_name,
+                    error=str(e),
+                )
+                raise
+
+        return observed
     
     async def classify_intent(self, state: GraphState) -> dict:
         question = state["question"]
@@ -218,14 +285,31 @@ class RAGWorkflow:
             return question
     
     async def retrieve_initial(self, state: GraphState) -> dict:
+        """
+        初次检索节点：对用户问题进行指代消解后，执行向量检索
+
+        流程：
+        1. 指代消解（把"它"、"这个"等指代词替换为具体实体）
+        2. 计算查询文本的 embedding 向量
+        3. 调用检索器获取相关文档
+        4. 自动合并父块，构建上下文
+        """
         question = state["question"]
         session_id = state.get("session_id")
 
+        # 如果有会话历史，先进行指代消解，否则直接用原始问题
         search_query = await self._resolve_coreference(question, session_id) if session_id else question
 
         logger.info("初次检索，原始问题: %s, 检索查询: %s", question[:50], search_query[:50])
 
+        # 计算 embedding 向量，并记录耗时
+        embedding_started_at = start_timer()
         query_vectors = await asyncio.to_thread(self.embedding_service.get_vectors, search_query)
+        record_span(
+            "embedding.query",
+            elapsed_ms(embedding_started_at),
+            query_preview=search_query[:80],
+        )
 
         results = await asyncio.to_thread(
             self.retriever.retrieve_documents,
@@ -319,9 +403,22 @@ class RAGWorkflow:
         return await asyncio.to_thread(rewrite_query, self.llm, question, feedback)
     
     async def retrieve_expanded(self, state: GraphState) -> dict:
+        """
+        二次检索节点：根据重写策略执行扩展检索
+
+        流程：
+        1. 根据 rewrite_strategy 选择查询（hyde / step_back / rewrite_query）
+        2. 计算 embedding 向量
+        3. 执行检索（扩大 top_k）
+        4. 融合初次和二次检索结果，去重
+        5. 自动合并父块，构建最终上下文
+        """
         logger.info("开始二次检索，策略: %s", state.get("rewrite_strategy"))
         
-        # 根据策略选择查询
+        # 根据策略选择查询：
+        # - hyde: 使用假设文档作为查询
+        # - step_back: 使用抽象后的宽泛问题作为查询
+        # - rewrite_query: 使用重写后的查询
         if state["rewrite_strategy"] == "hyde" and state.get("hypothetical_doc"):
             query = state["hypothetical_doc"]
         elif state["rewrite_strategy"] == "step_back" and state.get("step_back_question"):
@@ -332,7 +429,15 @@ class RAGWorkflow:
             query = state.get("resolved_question") or state["question"]
         
         logger.debug("二次检索查询: %s", query[:50])
+        # 计算 embedding 向量，并记录耗时（标记 phase="expanded" 区分初次检索）
+        embedding_started_at = start_timer()
         query_vectors = await asyncio.to_thread(self.embedding_service.get_vectors, query)
+        record_span(
+            "embedding.query",
+            elapsed_ms(embedding_started_at),
+            query_preview=query[:80],
+            phase="expanded",  # 标记为扩展检索阶段
+        )
         
         results = await asyncio.to_thread(
             self.retriever.retrieve_documents,
@@ -409,7 +514,22 @@ class RAGWorkflow:
         return {"answer": response.content}
     
     async def invoke(self, question: str, session_id: Optional[str] = None) -> dict:
+        """
+        调用 RAG 工作流（非流式）
+
+        注意：
+        - 如果当前上下文中已有 trace（比如被 API 中间件创建），则复用
+        - 如果没有 trace，则创建一个新的，并在结束后清理
+        """
         logger.info("工作流被调用，问题: %s", question[:50])
+
+        # 如果当前上下文中没有 trace，创建一个新的
+        trace_token = None
+        if get_trace() is None:
+            trace_token = set_trace(create_trace(get_request_id(), operation="workflow.invoke"))
+
+        # 把问题预览写入 trace 元数据
+        add_trace_metadata(question_preview=question[:80])
 
         await self.chat_store.create_tables()
 
@@ -433,6 +553,7 @@ class RAGWorkflow:
             "question": question,
             "session_id": session_id,
             "structured_memories": structured_memories,
+            "request_id": get_request_id(),
         }
 
         result = await self.app.ainvoke(initial_state)
@@ -466,12 +587,34 @@ class RAGWorkflow:
                 )
             )
 
+        # 把 trace 摘要放入结果中，方便上层（如 API）返回给客户端
+        result["trace"] = summarize_trace(get_trace())
+
+        # 如果在本方法中创建了 trace，则清理上下文
+        if trace_token is not None:
+            reset_trace(trace_token)
+
         return result
     
     async def invoke_with_trace(
         self, question: str, session_id: Optional[str] = None
     ) -> AsyncGenerator[Dict, None]:
+        """
+        调用 RAG 工作流（流式，带节点级追踪）
+
+        特点：
+        - 实时返回每个节点的执行结果
+        - 适合前端展示工作流执行进度
+        """
         logger.info("工作流被调用（带追踪），问题: %s", question[:50])
+
+        # 如果当前上下文中没有 trace，创建一个新的
+        trace_token = None
+        if get_trace() is None:
+            trace_token = set_trace(create_trace(get_request_id(), operation="workflow.invoke_with_trace"))
+
+        # 把问题预览写入 trace 元数据
+        add_trace_metadata(question_preview=question[:80])
 
         await self.chat_store.create_tables()
 
@@ -491,17 +634,21 @@ class RAGWorkflow:
                 self.memory_manager, session_id, question,
             )
 
+        # 组装初始状态，传入 request_id 保持追踪链路上下文
         initial_state = {
             "question": question,
             "session_id": session_id,
             "structured_memories": structured_memories,
+            "request_id": get_request_id(),
         }
 
+        # 流式执行工作流，实时返回每个节点的结果
         final_result = None
         merged_state = {}
         async for chunk in self.app.astream(initial_state):
             for node_name, node_output in chunk.items():
                 logger.debug("节点执行完成: %s", node_name)
+                # 返回节点执行摘要，方便前端展示进度
                 yield {
                     "type": "node_end",
                     "node": node_name,
@@ -542,11 +689,17 @@ class RAGWorkflow:
                     )
                 )
 
+            # 返回最终结果，包含完整的 trace 摘要
             yield {
                 "type": "final_result",
                 "answer": answer,
                 "full_result": merged_state,
+                "trace": summarize_trace(get_trace()),
             }
+
+        # 如果在本方法中创建了 trace，则清理上下文
+        if trace_token is not None:
+            reset_trace(trace_token)
     
     def _extract_node_summary(self, node_name: str, node_output: Dict) -> Dict:
         """提取节点输出的摘要信息，用于前端展示"""

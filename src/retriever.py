@@ -17,6 +17,7 @@ from pymilvus.client.abstract import AnnSearchRequest, RRFRanker
 from src.config import settings
 from src.models import RetrievalResult, ChunkLevel
 from src.vocab import VocabManager
+from src.observability import elapsed_ms, record_span, start_timer
 
 
 class Retriever:
@@ -289,19 +290,52 @@ class Retriever:
         """
         top_k = top_k or settings.RETRIEVAL_CONFIG["initial_top_k"]
         rerank_top_n = rerank_top_n or settings.RETRIEVAL_CONFIG["rerank_top_n"]
+        # 启动总计时器，记录整个检索流程的耗时
+        request_started_at = start_timer()
         
         # 如果未提供 sparse_vector，自动计算
         if query_sparse_vector is None:
             query_sparse_vector = self.get_sparse_vector(query)
         
-        # 第一步：Milvus 混合检索
+        # 第一步：Milvus 混合检索（Dense + Sparse + RRF 融合）
+        hybrid_started_at = start_timer()
         hybrid_results = self.hybrid_search(query_dense_vector, query_sparse_vector, top_k)
+        # 记录混合检索的耗时和结果数量
+        record_span(
+            "retriever.hybrid_search",
+            elapsed_ms(hybrid_started_at),
+            top_k=top_k,
+            results_count=len(hybrid_results),
+        )
         
         # 第二步：DashScope Rerank 精排
         documents = [r["content"] for r in hybrid_results]
-        reranked_results = self.rerank_with_dashscope(query, documents, rerank_top_n)
+        rerank_started_at = start_timer()
+        try:
+            reranked_results = self.rerank_with_dashscope(query, documents, rerank_top_n)
+            # 记录 Rerank 成功时的耗时和结果数量
+            record_span(
+                "retriever.rerank",
+                elapsed_ms(rerank_started_at),
+                model=settings.DASHSCOPE_RERANK_MODEL,
+                input_docs=len(documents),
+                top_n=rerank_top_n,
+                results_count=len(reranked_results),
+            )
+        except Exception as e:
+            # 记录 Rerank 失败时的错误信息
+            record_span(
+                "retriever.rerank",
+                elapsed_ms(rerank_started_at),
+                status="error",  # 标记为错误状态
+                model=settings.DASHSCOPE_RERANK_MODEL,
+                input_docs=len(documents),
+                top_n=rerank_top_n,
+                error=str(e),
+            )
+            raise
         
-        # 第三步：组装最终结果
+        # 第三步：组装最终结果，把 Rerank 的分数和原始结果合并
         final_results = []
         for rerank_item in reranked_results:
             original_result = hybrid_results[rerank_item["index"]]
@@ -314,6 +348,16 @@ class Retriever:
                 metadata=original_result.get("metadata", {}),
             ))
         
+        # 记录整个检索流程的总耗时和最终结果数量
+        record_span(
+            "retriever.retrieve_documents",
+            elapsed_ms(request_started_at),
+            query_preview=query[:80],
+            top_k=top_k,
+            rerank_top_n=rerank_top_n,
+            results_count=len(final_results),
+        )
+
         return final_results
     
     def _parse_results(self, search_results) -> List[Dict]:

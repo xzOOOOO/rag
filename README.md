@@ -43,6 +43,13 @@
 - **PostgreSQL 关系型数据库**：存储文档层次结构和聊天历史
 - **FastAPI 服务**：异步高性能 API 服务
 
+### 可观测性
+
+- **请求级追踪**：每个 HTTP 请求自动生成或继承 `X-Request-ID`，响应头和日志中保持一致
+- **节点耗时统计**：自动记录 LangGraph 各节点耗时，包括意图分类、初次检索、文档打分、查询重写、二次检索和答案生成
+- **检索链路拆分**：分别记录 Embedding、Milvus Hybrid Search、DashScope Rerank 的耗时、输入规模和返回结果数
+- **Trace 回传与落库**：`/api/chat` 和 `/api/chat/stream` 返回 trace 摘要，并写入助手消息 metadata，便于复盘慢请求和异常请求
+
 ## 系统架构
 
 ```
@@ -314,7 +321,25 @@ Content-Type: application/json
 {
   "answer": "RAG（检索增强生成）是一种结合信息检索和文本生成的技术...",
   "session_id": "session-uuid",
-  "is_chitchat": false
+  "is_chitchat": false,
+  "request_id": "f5a1b6c9e2d44b4fa1f5b2b5c4f1e3a7",
+  "trace": {
+    "request_id": "f5a1b6c9e2d44b4fa1f5b2b5c4f1e3a7",
+    "operation": "POST /api/chat",
+    "total_duration_ms": 1832.4,
+    "spans": [
+      {"name": "workflow.classify_intent", "duration_ms": 210.7, "node": "classify_intent"},
+      {"name": "embedding.query", "duration_ms": 126.5},
+      {"name": "retriever.hybrid_search", "duration_ms": 48.3, "results_count": 50},
+      {"name": "retriever.rerank", "duration_ms": 421.9, "results_count": 10},
+      {"name": "workflow.generate_answer", "duration_ms": 780.2, "node": "generate_answer"}
+    ],
+    "metadata": {
+      "http_method": "POST",
+      "path": "/api/chat",
+      "status_code": 200
+    }
+  }
 }
 ```
 
@@ -332,10 +357,8 @@ Content-Type: application/json
 
 **响应格式：** Server-Sent Events (SSE)
 
-```
-data: {"answer": "RAG（检索增强生成）是...", "session_id": "uuid", "is_chitchat": false, "done": false}
-
-data: {"answer": "...一种结合信息检索...", "session_id": "uuid", "is_chitchat": false, "done": false}
+```text
+data: {"answer": "RAG（检索增强生成）是...", "session_id": "uuid", "is_chitchat": false, "request_id": "f5a1...", "trace": {"spans": [...]}, "done": true}
 
 data: [DONE]
 ```
