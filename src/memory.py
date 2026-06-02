@@ -220,12 +220,17 @@ class MemoryStore:
         self.embedding_service = embedding_service
         self._milvus_collection: Optional[Collection] = None
 
+    @staticmethod
+    def _escape_expr_value(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+
     def _get_or_create_milvus_collection(self) -> Collection:
         """
         获取或创建 Milvus 记忆集合
 
         集合字段：
         - memory_id: 主键
+        - user_id: 用户隔离字段，标识记忆归属的用户
         - session_id: 会话ID
         - content: 记忆内容
         - memory_type: 记忆类型
@@ -234,10 +239,31 @@ class MemoryStore:
         collection_name = settings.STRUCTURED_MEMORY_CONFIG["milvus_collection"]
 
         if utility.has_collection(collection_name):
-            return Collection(collection_name)
+            collection = Collection(collection_name)
+            fields = {field.name: field for field in collection.schema.fields}
+            # 用户隔离：检查是否包含 user_id 字段（旧集合可能缺少）
+            missing_fields = {"user_id", "session_id", "dense_vector"} - set(fields)
+            dim_mismatch = (
+                "dense_vector" in fields
+                and fields["dense_vector"].params.get("dim", settings.EMBEDDING_DIMENSION) != settings.EMBEDDING_DIMENSION
+            )
+            if missing_fields or dim_mismatch:
+                reason = []
+                if missing_fields:
+                    reason.append(f"missing fields: {sorted(missing_fields)}")
+                if dim_mismatch:
+                    reason.append("dense_vector dimension mismatch")
+                raise RuntimeError(
+                    f"Memory Milvus collection '{collection_name}' schema is incompatible "
+                    f"({'; '.join(reason)}). Run `python scripts/reset_storage.py --yes` "
+                    "or use a new MEMORY_MILVUS_COLLECTION name."
+                )
+            else:
+                return collection
 
         fields = [
             FieldSchema(name="memory_id", dtype=DataType.VARCHAR, max_length=255, is_primary=True),
+            FieldSchema(name="user_id", dtype=DataType.VARCHAR, max_length=255),  # 用户隔离：新增 user_id 字段
             FieldSchema(name="session_id", dtype=DataType.VARCHAR, max_length=255),
             FieldSchema(name="content", dtype=DataType.VARCHAR, max_length=65535),
             FieldSchema(name="memory_type", dtype=DataType.VARCHAR, max_length=50),
@@ -268,6 +294,7 @@ class MemoryStore:
 
     async def add_memory(
         self,
+        user_id: str,
         session_id: str,
         fact: ExtractedFact,
         source_message_ids: Optional[List[str]] = None,
@@ -277,12 +304,20 @@ class MemoryStore:
 
         双写流程：
         1. 生成 Dense 向量
-        2. 写入 PostgreSQL（结构化数据）
-        3. 写入 Milvus（向量索引）
+        2. 写入 PostgreSQL（结构化数据，绑定 user_id）
+        3. 写入 Milvus（向量索引，绑定 user_id）
+
+        Args:
+            user_id: 用户隔离字段，记忆归属的用户
+            session_id: 会话 ID
+            fact: 提取的事实
+            source_message_ids: 来源消息 ID 列表
         """
         dense_vector = self.embedding_service.get_dense_embedding(fact.content)
 
+        # 用户隔离：写入 PostgreSQL 时传入 user_id
         memory_id = await self.chat_store.add_memory(
+            user_id=user_id,
             session_id=session_id,
             content=fact.content,
             memory_type=fact.memory_type.value,
@@ -306,8 +341,10 @@ class MemoryStore:
 
         try:
             collection = self._ensure_milvus()
+            # 用户隔离：Milvus 向量索引也绑定 user_id
             collection.insert([{
                 "memory_id": memory_id,
+                "user_id": user_id,
                 "session_id": session_id,
                 "content": fact.content,
                 "memory_type": fact.memory_type.value,
@@ -319,24 +356,36 @@ class MemoryStore:
         logger.info("添加记忆 [%s]: %s", fact.memory_type.value, fact.content[:50])
         return memory
 
-    async def update_memory(self, memory_id: str, updated_content: str, current_merged_count: int):
+    async def update_memory(self, user_id: str, memory_id: str, updated_content: str, current_merged_count: int):
         """
         更新已有记忆的内容
 
-        同时更新 PostgreSQL 和 Milvus
+        同时更新 PostgreSQL 和 Milvus，均按 user_id 隔离。
+
+        Args:
+            user_id: 用户隔离字段，只更新该用户的记忆
+            memory_id: 记忆 ID
+            updated_content: 新内容
+            current_merged_count: 当前合并次数
         """
-        await self.chat_store.update_memory(memory_id, updated_content, current_merged_count + 1)
+        # 用户隔离：更新 PostgreSQL 时传入 user_id
+        await self.chat_store.update_memory(user_id, memory_id, updated_content, current_merged_count + 1)
+        stored_memory = await self.chat_store.get_memory(user_id, memory_id)
 
         new_vector = self.embedding_service.get_dense_embedding(updated_content)
 
         try:
             collection = self._ensure_milvus()
-            collection.delete(expr=f'memory_id == "{memory_id}"')
+            # 用户隔离：删除和插入都按 user_id 过滤，防止越权操作
+            escaped_user_id = self._escape_expr_value(user_id)
+            escaped_memory_id = self._escape_expr_value(memory_id)
+            collection.delete(expr=f'user_id == "{escaped_user_id}" && memory_id == "{escaped_memory_id}"')
             collection.insert([{
                 "memory_id": memory_id,
-                "session_id": "",
+                "user_id": user_id,  # 用户隔离：重新插入时绑定 user_id
+                "session_id": stored_memory.session_id if stored_memory else "",
                 "content": updated_content,
-                "memory_type": "",
+                "memory_type": stored_memory.memory_type if stored_memory else "",
                 "dense_vector": new_vector,
             }])
         except Exception as e:
@@ -346,18 +395,32 @@ class MemoryStore:
 
     async def get_session_memories(
         self,
+        user_id: str,
         session_id: str,
         memory_type: Optional[MemoryType] = None,
+        include_user_memories: bool = False,
     ) -> List[Memory]:
         """
         获取会话的所有记忆（或指定类型的记忆）
 
-        从 PostgreSQL 读取，同时附带向量（用于合并判断）
+        从 PostgreSQL 读取，同时附带向量（用于合并判断）。
+
+        Args:
+            user_id: 用户隔离字段，只查询该用户的记忆
+            session_id: 会话 ID
+            memory_type: 记忆类型过滤
+            include_user_memories: 是否包含该用户跨会话的语义/情景记忆
+
+        注意：
+        - 查询条件包含 user_id，防止越权读取其他用户记忆
+        - working 记忆只查当前会话，semantic/episodic 可跨会话
         """
         rows = await self.chat_store.get_session_memories(
+            user_id=user_id,
             session_id=session_id,
             memory_type=memory_type.value if memory_type else None,
             limit=settings.STRUCTURED_MEMORY_CONFIG["max_memories_per_session"],
+            include_user_memories=include_user_memories,
         )
 
         memories = []
@@ -377,20 +440,29 @@ class MemoryStore:
 
         return memories
 
-    async def cleanup_working_memories(self, session_id: str):
+    async def cleanup_working_memories(self, user_id: str, session_id: str):
         """
         清理工作记忆
 
         工作记忆是短期的，会话结束后可以清理。
         在新会话开始时调用，避免旧的工作记忆干扰新对话。
+
+        Args:
+            user_id: 用户隔离字段，只清理该用户的工作记忆
+            session_id: 会话 ID
+
+        注意：
+        - 只删除该用户、该会话的 working 记忆，不影响其他用户
         """
         rows = await self.chat_store.get_session_memories(
+            user_id=user_id,
             session_id=session_id,
             memory_type=MemoryType.WORKING.value,
         )
 
         for row in rows:
-            await self.chat_store.delete_memory(row.memory_id)
+            # 用户隔离：删除时传入 user_id，确保只删除当前用户的记忆
+            await self.chat_store.delete_memory(user_id, row.memory_id)
 
         if rows:
             logger.info("清理了 %d 条工作记忆（session: %s）", len(rows), session_id[:8])
@@ -418,6 +490,7 @@ class MemoryRetriever:
 
     async def retrieve(
         self,
+        user_id: str,
         session_id: str,
         query: str,
         top_k: Optional[int] = None,
@@ -426,6 +499,7 @@ class MemoryRetriever:
         检索与当前问题相关的记忆
 
         Args:
+            user_id: 用户隔离字段，只检索该用户的记忆
             session_id: 会话ID
             query: 当前用户问题
             top_k: 返回的最大记忆数量
@@ -439,20 +513,25 @@ class MemoryRetriever:
             }
 
         流程：
-        1. 从 Milvus 向量检索 top_k 条相关记忆
-        2. 如果 Milvus 不可用，降级为从 PostgreSQL 全量读取
+        1. 从 Milvus 向量检索 top_k 条相关记忆（按 user_id 过滤）
+        2. 如果 Milvus 不可用，降级为从 PostgreSQL 全量读取（按 user_id 过滤）
         3. 按记忆类型分组返回
         """
         if top_k is None:
             top_k = settings.STRUCTURED_MEMORY_CONFIG["retrieval_top_k"]
 
-        memory_ids = self._vector_search(session_id, query, top_k)
+        # 用户隔离：向量检索时传入 user_id，只搜当前用户的记忆
+        memory_ids = self._vector_search(user_id, session_id, query, top_k)
 
         if memory_ids:
-            all_memories = await self.memory_store.get_session_memories(session_id)
+            all_memories = await self.memory_store.get_session_memories(
+                user_id, session_id, include_user_memories=True
+            )
             memories = [m for m in all_memories if m.memory_id in memory_ids]
         else:
-            memories = await self.memory_store.get_session_memories(session_id)
+            memories = await self.memory_store.get_session_memories(
+                user_id, session_id, include_user_memories=True
+            )
             memories = memories[:top_k]
 
         grouped: Dict[str, List[str]] = {
@@ -472,12 +551,22 @@ class MemoryRetriever:
 
         return grouped
 
-    def _vector_search(self, session_id: str, query: str, top_k: int) -> List[str]:
+    def _vector_search(self, user_id: str, session_id: str, query: str, top_k: int) -> List[str]:
         """
         在 Milvus 中做向量检索
 
         返回匹配的 memory_id 列表。
         如果 Milvus 不可用，返回空列表（降级处理）。
+
+        Args:
+            user_id: 用户隔离字段，只检索该用户的记忆
+            session_id: 会话 ID
+            query: 查询文本
+            top_k: 返回的最大数量
+
+        注意：
+        - 检索表达式包含 user_id 过滤，确保不返回其他用户记忆
+        - working 记忆只查当前会话，semantic/episodic 可跨会话
         """
         try:
             collection = self.memory_store._ensure_milvus()
@@ -485,13 +574,19 @@ class MemoryRetriever:
             query_vector = self.embedding_service.get_dense_embedding(query)
 
             search_params = {"metric_type": "L2", "params": {"nprobe": 16}}
+            escaped_user_id = self.memory_store._escape_expr_value(user_id)
+            escaped_session_id = self.memory_store._escape_expr_value(session_id)
 
+            # 用户隔离：检索表达式按 user_id 过滤，working 记忆限制在当前会话
             results = collection.search(
                 data=[query_vector],
                 anns_field="dense_vector",
                 param=search_params,
                 limit=top_k,
-                expr=f'session_id == "{session_id}"',
+                expr=(
+                    f'user_id == "{escaped_user_id}" && '
+                    f'(memory_type != "working" || session_id == "{escaped_session_id}")'
+                ),
                 output_fields=["memory_id"],
             )
 
@@ -554,6 +649,7 @@ class StructuredMemoryManager:
 
     async def process_conversation(
         self,
+        user_id: str,
         session_id: str,
         conversation: str,
         source_message_ids: Optional[List[str]] = None,
@@ -577,7 +673,9 @@ class StructuredMemoryManager:
             logger.debug("未提取到有价值的事实，跳过记忆存储")
             return
 
-        existing_memories = await self.memory_store.get_session_memories(session_id)
+        existing_memories = await self.memory_store.get_session_memories(
+            user_id, session_id, include_user_memories=True
+        )
 
         similarity_threshold = settings.STRUCTURED_MEMORY_CONFIG["similarity_threshold"]
 
@@ -594,6 +692,7 @@ class StructuredMemoryManager:
 
             if merge_result.decision == MemoryMergeDecision.ADD:
                 new_memory = await self.memory_store.add_memory(
+                    user_id=user_id,
                     session_id=session_id,
                     fact=fact,
                     source_message_ids=source_message_ids,
@@ -608,6 +707,7 @@ class StructuredMemoryManager:
                     )
                     current_count = target.merged_count if target else 1
                     await self.memory_store.update_memory(
+                        user_id=user_id,
                         memory_id=merge_result.existing_memory_id,
                         updated_content=merge_result.updated_content,
                         current_merged_count=current_count,
@@ -621,6 +721,7 @@ class StructuredMemoryManager:
 
     async def retrieve_memories(
         self,
+        user_id: str,
         session_id: str,
         query: str,
     ) -> Dict[str, str]:
@@ -648,5 +749,5 @@ class StructuredMemoryManager:
                 "working_memories": "（未启用）",
             }
 
-        grouped = await self.memory_retriever.retrieve(session_id, query)
+        grouped = await self.memory_retriever.retrieve(user_id, session_id, query)
         return self.memory_retriever.format_memories_for_prompt(grouped)

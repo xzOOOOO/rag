@@ -99,6 +99,10 @@ class Settings:
         """
         self.MILVUS_URI = f"http://{self.MILVUS_HOST}:{self.MILVUS_PORT}"
         self.POSTGRES_URI = f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+
+    # ==================== 用户隔离配置 ====================
+    # 旧数据迁移时归属到的默认用户。生产环境仍应由可信网关或认证系统传入 X-User-ID。
+    DEFAULT_USER_ID: str = os.getenv("DEFAULT_USER_ID", "default")
     
     # ==================== 词表路径配置 ====================
     # BM25 词表文件的存储路径

@@ -13,6 +13,8 @@ import os
 import jieba
 import json
 import math
+import re
+from pathlib import Path
 from typing import List, Dict, Optional
 from collections import defaultdict, Counter
 from src.config import settings
@@ -32,45 +34,84 @@ class VocabManager:
     词表可以持久化到 JSON 文件。
     """
     
-    def __init__(self):
+    def __init__(self, user_id: Optional[str] = None, vocab_path: Optional[str] = None):
         """
         初始化 VocabManager
-        
-        设置词表路径，初始化统计信息，并加载已有词表。
+
+        Args:
+            user_id: 用户隔离字段，每个用户有独立的词表文件
+            vocab_path: 自定义词表路径（可选）
+
+        注意：
+        - 默认词表路径按用户生成，如 data/vocab/alice.json
+        - 默认用户会同时尝试加载旧版全局词表（兼容升级）
         """
-        self.vocab_path = settings.VOCAB_PATH
+        self.user_id = user_id or settings.DEFAULT_USER_ID
+        # 用户隔离：按用户生成独立的词表文件路径
+        self.vocab_path = vocab_path or self._resolve_vocab_path(self.user_id)
+        self.legacy_vocab_path = settings.VOCAB_PATH
         self.vocab: Dict[str, int] = {}  # 词 -> 文档频率 (DF) 每个词在多少文档中出现
         self.total_docs: int = 0
         self.avgdl: float = 0.0  # 平均文档长度
         self.doc_lengths: List[int] = []
         self.doc_tokens: List[List[str]] = []  # 保存每个文档的分词结果，用于构建索引时计算 BM25
         self._load_vocab()
+
+    @staticmethod
+    def safe_user_id(user_id: Optional[str]) -> str:
+        """将 user_id 转为可安全用于文件名的形式（替换非法字符为下划线，限制长度 128）。"""
+        raw = (user_id or settings.DEFAULT_USER_ID).strip()
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", raw)
+        return (safe[:128] or settings.DEFAULT_USER_ID)
+
+    @classmethod
+    def _resolve_vocab_path(cls, user_id: str) -> str:
+        """
+        用户隔离：按用户生成独立的词表文件路径。
+
+        例如：
+        - VOCAB_PATH=data/vocab.json → 用户词表保存到 data/vocab/{user}.json
+        - VOCAB_PATH 指向目录 → 直接保存到该目录下 {user}.json
+        """
+        base = Path(settings.VOCAB_PATH)
+        vocab_dir = base.with_suffix("") if base.suffix else base
+        return str(vocab_dir / f"{cls.safe_user_id(user_id)}.json")
     
     def _load_vocab(self):
         """
         从文件加载词表
-        
+
         尝试从 JSON 文件加载词表数据。
         如果文件不存在，初始化为空词表。
-        
+
         注意：
         - 该方法在初始化时自动调用
         - 文件不存在时不会报错，而是初始化为空状态
+        - 默认用户会同时尝试加载旧版全局词表（兼容升级）
         """
-        try:
-            with open(self.vocab_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                self.vocab = data.get("vocab", {})
-                self.total_docs = data.get("total_docs", 0)
-                self.doc_lengths = data.get("doc_lengths", [])
-                self.avgdl = data.get("avgdl", 0.0)
-                self.doc_tokens = data.get("doc_tokens", [])
-        except FileNotFoundError:
-            self.vocab = {}
-            self.total_docs = 0
-            self.doc_lengths = []
-            self.avgdl = 0.0
-            self.doc_tokens = []
+        load_paths = [self.vocab_path]
+        # 用户隔离：默认用户同时尝试加载旧版全局词表（兼容升级）
+        if self.user_id == settings.DEFAULT_USER_ID and self.legacy_vocab_path != self.vocab_path:
+            load_paths.append(self.legacy_vocab_path)
+
+        for path in load_paths:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    self.vocab = data.get("vocab", {})
+                    self.total_docs = data.get("total_docs", 0)
+                    self.doc_lengths = data.get("doc_lengths", [])
+                    self.avgdl = data.get("avgdl", 0.0)
+                    self.doc_tokens = data.get("doc_tokens", [])
+                    return
+            except FileNotFoundError:
+                continue
+
+        self.vocab = {}
+        self.total_docs = 0
+        self.doc_lengths = []
+        self.avgdl = 0.0
+        self.doc_tokens = []
     
     def save_vocab(self):
         """
@@ -351,5 +392,6 @@ class VocabManager:
         self.vocab = {}
         self.total_docs = 0
         self.doc_lengths = []
+        self.doc_tokens = []
         self.avgdl = 0.0
         self.save_vocab()

@@ -26,6 +26,7 @@ def format_messages(messages: List) -> str:
 
 async def process_conversation_to_memory(
     memory_manager: StructuredMemoryManager,
+    user_id: str,
     session_id: str,
     messages: List,
     source_message_ids: Optional[List[str]] = None,
@@ -37,6 +38,7 @@ async def process_conversation_to_memory(
 
     Args:
         memory_manager: 结构化记忆管理器
+        user_id: 用户ID
         session_id: 会话ID
         messages: 消息列表
         source_message_ids: 来源消息ID列表
@@ -52,6 +54,7 @@ async def process_conversation_to_memory(
     conversation = format_messages(messages)
 
     await memory_manager.process_conversation(
+        user_id=user_id,
         session_id=session_id,
         conversation=conversation,
         source_message_ids=source_message_ids,
@@ -60,6 +63,7 @@ async def process_conversation_to_memory(
 
 async def build_structured_memory_context(
     memory_manager: StructuredMemoryManager,
+    user_id: str,
     session_id: str,
     query: str,
 ) -> Optional[Dict[str, str]]:
@@ -80,4 +84,4 @@ async def build_structured_memory_context(
     if not settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
         return None
 
-    return await memory_manager.retrieve_memories(session_id, query)
+    return await memory_manager.retrieve_memories(user_id, session_id, query)

@@ -55,6 +55,7 @@ logger = setup_logger("rag.workflow")
 
 class GraphState(TypedDict):
     question: str
+    user_id: str
     session_id: Optional[str]
     request_id: Optional[str]
     resolved_question: Optional[str]
@@ -239,7 +240,7 @@ class RAGWorkflow:
         
         return {"chitchat_answer": response.content}
     
-    async def _resolve_coreference(self, question: str, session_id: str) -> str:
+    async def _resolve_coreference(self, user_id: str, question: str, session_id: str) -> str:
         COREF_INDICATORS = [
             "它", "他", "她", "它们", "他们", "她们",
             "这个", "那个", "这些", "那些","刚刚",
@@ -251,7 +252,7 @@ class RAGWorkflow:
             logger.debug("问题中无指代词，跳过指代消解")
             return question
 
-        messages = await self.chat_store.get_session_messages(session_id, limit=6)
+        messages = await self.chat_store.get_session_messages(user_id, session_id, limit=6)
         if not messages:
             logger.debug("无对话历史，跳过指代消解")
             return question
@@ -295,16 +296,17 @@ class RAGWorkflow:
         4. 自动合并父块，构建上下文
         """
         question = state["question"]
+        user_id = state.get("user_id") or settings.DEFAULT_USER_ID
         session_id = state.get("session_id")
 
         # 如果有会话历史，先进行指代消解，否则直接用原始问题
-        search_query = await self._resolve_coreference(question, session_id) if session_id else question
+        search_query = await self._resolve_coreference(user_id, question, session_id) if session_id else question
 
         logger.info("初次检索，原始问题: %s, 检索查询: %s", question[:50], search_query[:50])
 
         # 计算 embedding 向量，并记录耗时
         embedding_started_at = start_timer()
-        query_vectors = await asyncio.to_thread(self.embedding_service.get_vectors, search_query)
+        query_vectors = await asyncio.to_thread(self.embedding_service.get_vectors, search_query, user_id)
         record_span(
             "embedding.query",
             elapsed_ms(embedding_started_at),
@@ -316,6 +318,7 @@ class RAGWorkflow:
             query=search_query,
             query_dense_vector=query_vectors["dense"],
             query_sparse_vector=query_vectors["sparse"],
+            user_id=user_id,
         )
 
         logger.info("初次检索返回 %d 条结果", len(results) if results else 0)
@@ -334,7 +337,7 @@ class RAGWorkflow:
                 parent_ids.add(result.parent_id)
 
         logger.debug("正在获取 %d 个父块", len(parent_ids))
-        parent_chunks = await get_parent_chunks(self.chat_store, list(parent_ids))
+        parent_chunks = await get_parent_chunks(self.chat_store, user_id, list(parent_ids))
 
         merged_chunks = auto_merge(results, parent_chunks)
         logger.info("合并为 %d 个块", len(merged_chunks))
@@ -414,6 +417,7 @@ class RAGWorkflow:
         5. 自动合并父块，构建最终上下文
         """
         logger.info("开始二次检索，策略: %s", state.get("rewrite_strategy"))
+        user_id = state.get("user_id") or settings.DEFAULT_USER_ID
         
         # 根据策略选择查询：
         # - hyde: 使用假设文档作为查询
@@ -431,7 +435,7 @@ class RAGWorkflow:
         logger.debug("二次检索查询: %s", query[:50])
         # 计算 embedding 向量，并记录耗时（标记 phase="expanded" 区分初次检索）
         embedding_started_at = start_timer()
-        query_vectors = await asyncio.to_thread(self.embedding_service.get_vectors, query)
+        query_vectors = await asyncio.to_thread(self.embedding_service.get_vectors, query, user_id)
         record_span(
             "embedding.query",
             elapsed_ms(embedding_started_at),
@@ -444,6 +448,7 @@ class RAGWorkflow:
             query=query,
             query_dense_vector=query_vectors["dense"],
             query_sparse_vector=query_vectors["sparse"],
+            user_id=user_id,
             top_k=settings.RETRIEVAL_CONFIG["expanded_top_k"],
         )
         
@@ -469,7 +474,7 @@ class RAGWorkflow:
                 parent_ids.add(result.parent_id)
         
         logger.debug("正在获取 %d 个父块（融合检索）", len(parent_ids))
-        parent_chunks = await get_parent_chunks(self.chat_store, list(parent_ids))
+        parent_chunks = await get_parent_chunks(self.chat_store, user_id, list(parent_ids))
         
         merged_chunks = auto_merge(merged_results, parent_chunks)
         logger.info("融合结果合并为 %d 个块", len(merged_chunks))
@@ -513,7 +518,12 @@ class RAGWorkflow:
 
         return {"answer": response.content}
     
-    async def invoke(self, question: str, session_id: Optional[str] = None) -> dict:
+    async def invoke(
+        self,
+        question: str,
+        user_id: str = settings.DEFAULT_USER_ID,
+        session_id: Optional[str] = None,
+    ) -> dict:
         """
         调用 RAG 工作流（非流式）
 
@@ -529,15 +539,16 @@ class RAGWorkflow:
             trace_token = set_trace(create_trace(get_request_id(), operation="workflow.invoke"))
 
         # 把问题预览写入 trace 元数据
-        add_trace_metadata(question_preview=question[:80])
+        add_trace_metadata(user_id=user_id, question_preview=question[:80])
 
         await self.chat_store.create_tables()
 
         if not session_id:
-            session_id = await self.chat_store.create_session(title=question[:30])
+            session_id = await self.chat_store.create_session(user_id, title=question[:30])
             logger.info("创建新会话: %s", session_id)
 
         await self.chat_store.add_message(
+            user_id=user_id,
             session_id=session_id,
             role="user",
             content=question,
@@ -546,11 +557,12 @@ class RAGWorkflow:
         structured_memories = None
         if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
             structured_memories = await build_structured_memory_context(
-                self.memory_manager, session_id, question,
+                self.memory_manager, user_id, session_id, question,
             )
 
         initial_state = {
             "question": question,
+            "user_id": user_id,
             "session_id": session_id,
             "structured_memories": structured_memories,
             "request_id": get_request_id(),
@@ -567,6 +579,7 @@ class RAGWorkflow:
 
         assistant_msg_id = await self.chat_store.add_message(
             session_id=session_id,
+            user_id=user_id,
             role="assistant",
             content=answer,
             metadata={
@@ -579,11 +592,11 @@ class RAGWorkflow:
         )
 
         if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
-            messages = await self.chat_store.get_session_messages(session_id, limit=4)
+            messages = await self.chat_store.get_session_messages(user_id, session_id, limit=4)
             msg_ids = [m.message_id for m in messages]
             asyncio.create_task(
                 process_conversation_to_memory(
-                    self.memory_manager, session_id, messages, msg_ids,
+                    self.memory_manager, user_id, session_id, messages, msg_ids,
                 )
             )
 
@@ -597,7 +610,10 @@ class RAGWorkflow:
         return result
     
     async def invoke_with_trace(
-        self, question: str, session_id: Optional[str] = None
+        self,
+        question: str,
+        user_id: str = settings.DEFAULT_USER_ID,
+        session_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict, None]:
         """
         调用 RAG 工作流（流式，带节点级追踪）
@@ -614,15 +630,16 @@ class RAGWorkflow:
             trace_token = set_trace(create_trace(get_request_id(), operation="workflow.invoke_with_trace"))
 
         # 把问题预览写入 trace 元数据
-        add_trace_metadata(question_preview=question[:80])
+        add_trace_metadata(user_id=user_id, question_preview=question[:80])
 
         await self.chat_store.create_tables()
 
         if not session_id:
-            session_id = await self.chat_store.create_session(title=question[:30])
+            session_id = await self.chat_store.create_session(user_id, title=question[:30])
             logger.info("为追踪创建新会话: %s", session_id)
 
         await self.chat_store.add_message(
+            user_id=user_id,
             session_id=session_id,
             role="user",
             content=question,
@@ -631,12 +648,13 @@ class RAGWorkflow:
         structured_memories = None
         if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
             structured_memories = await build_structured_memory_context(
-                self.memory_manager, session_id, question,
+                self.memory_manager, user_id, session_id, question,
             )
 
         # 组装初始状态，传入 request_id 保持追踪链路上下文
         initial_state = {
             "question": question,
+            "user_id": user_id,
             "session_id": session_id,
             "structured_memories": structured_memories,
             "request_id": get_request_id(),
@@ -668,6 +686,7 @@ class RAGWorkflow:
             merged_state["session_id"] = session_id
 
             await self.chat_store.add_message(
+                user_id=user_id,
                 session_id=session_id,
                 role="assistant",
                 content=answer,
@@ -681,11 +700,11 @@ class RAGWorkflow:
             )
 
             if settings.STRUCTURED_MEMORY_CONFIG["enabled"]:
-                messages = await self.chat_store.get_session_messages(session_id, limit=4)
+                messages = await self.chat_store.get_session_messages(user_id, session_id, limit=4)
                 msg_ids = [m.message_id for m in messages]
                 asyncio.create_task(
                     process_conversation_to_memory(
-                        self.memory_manager, session_id, messages, msg_ids,
+                        self.memory_manager, user_id, session_id, messages, msg_ids,
                     )
                 )
 

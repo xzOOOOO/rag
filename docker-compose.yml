@@ -39,7 +39,10 @@ services:
       # 连接 Milvus
       MILVUS_HOST: milvus
       MILVUS_PORT: 19530
-      MILVUS_COLLECTION: rag_documents
+      MILVUS_COLLECTION: ${MILVUS_COLLECTION:-rag_documents}
+
+      # 用户隔离配置
+      DEFAULT_USER_ID: ${DEFAULT_USER_ID:-default}
 
       # 词表路径配置
       VOCAB_PATH: data/vocab.json

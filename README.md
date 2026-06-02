@@ -226,6 +226,9 @@ MILVUS_HOST=localhost
 MILVUS_PORT=19530
 MILVUS_COLLECTION=rag_documents
 
+# 用户隔离配置
+DEFAULT_USER_ID=default
+
 # PostgreSQL 关系型数据库配置
 POSTGRES_HOST=localhost
 POSTGRES_PORT=5432
@@ -255,6 +258,8 @@ python src/run.py
 
 ### API 接口
 
+除 `/health` 外，业务接口都需要请求头 `X-User-ID`。该值用于隔离会话、上传文档、Milvus 检索、BM25 词表和结构化记忆；生产环境应由可信网关或认证系统写入。
+
 #### 1. 健康检查
 
 ```http
@@ -274,6 +279,7 @@ GET /health
 
 ```http
 POST /api/ingest/file
+X-User-ID: alice
 Content-Type: multipart/form-data
 
 file: <your-document.pdf>
@@ -297,6 +303,7 @@ file: <your-document.pdf>
 
 ```http
 POST /api/ingest/files
+X-User-ID: alice
 Content-Type: multipart/form-data
 
 files: <file1.pdf>, <file2.docx>, ...
@@ -306,6 +313,7 @@ files: <file1.pdf>, <file2.docx>, ...
 
 ```http
 POST /api/chat
+X-User-ID: alice
 Content-Type: application/json
 
 {
@@ -347,6 +355,7 @@ Content-Type: application/json
 
 ```http
 POST /api/chat/stream
+X-User-ID: alice
 Content-Type: application/json
 
 {
@@ -368,13 +377,18 @@ data: [DONE]
 ```http
 # 获取会话列表
 GET /api/sessions?limit=20
+X-User-ID: alice
 
 # 获取单个会话
 GET /api/sessions/{session_id}
+X-User-ID: alice
 
 # 删除会话
 DELETE /api/sessions/{session_id}
+X-User-ID: alice
 ```
+
+> 旧 Milvus 集合如果缺少 `user_id` 字段，无法安全过滤用户数据。开发环境可运行 `python scripts/reset_storage.py --yes` 删除 PostgreSQL 业务表、Milvus 集合和 BM25 词表；如果希望删完立刻重建 PostgreSQL 表，加 `--recreate`。
 
 ## 配置说明
 
@@ -471,15 +485,17 @@ curl http://localhost:8000/health
 
 # 文档入库
 curl -X POST http://localhost:8000/api/ingest/file \
+  -H "X-User-ID: alice" \
   -F "file=@document.pdf"
 
 # 提问
 curl -X POST http://localhost:8000/api/chat \
+  -H "X-User-ID: alice" \
   -H "Content-Type: application/json" \
   -d '{"question": "什么是 RAG？"}'
 
 # 获取会话列表
-curl http://localhost:8000/api/sessions
+curl -H "X-User-ID: alice" http://localhost:8000/api/sessions
 ```
 
 ## 核心模块说明

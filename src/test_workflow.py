@@ -62,7 +62,7 @@ async def test_ingest(clear_old_data: bool = True):
     print(f"   L3 块数: {len(chunks['l3_chunks'])}")
     
     print("\n2. 入库...")
-    result = await ingestor.ingest_chunks(chunks)
+    result = await ingestor.ingest_chunks(chunks, user_id="test-user")
     print(f"   入库结果: {result}")
     
     print("\n✅ 文档入库测试完成！")
@@ -295,7 +295,7 @@ async def test_conversation_memory_with_trace():
     workflow = RAGWorkflow()
     
     await workflow.chat_store.create_tables()
-    session_id = await workflow.chat_store.create_session(title="测试对话")
+    session_id = await workflow.chat_store.create_session("test-user", title="测试对话")
     print(f"\n[创建会话ID: {session_id}]")
     
     conversation_sequence = [
@@ -330,7 +330,7 @@ async def test_conversation_memory_with_trace():
         print(f"用户: {turn['question']}")
         print(f"[使用会话ID: {session_id}]")
         
-        async for event in workflow.invoke_with_trace(turn['question'], session_id=session_id):
+        async for event in workflow.invoke_with_trace(turn['question'], user_id="test-user", session_id=session_id):
             if event["type"] == "node_end":
                 node_name = event["node"]
                 node_display = node_name_map.get(node_name, node_name)

@@ -159,9 +159,13 @@ class DocumentProcessor:
         # 如果没有提供元数据，从文件路径中提取
         if metadata is None:
             metadata = {"filename": Path(file_path).name}
+        else:
+            metadata = dict(metadata)
         
-        # 生成文档 ID
-        doc_id = self._generate_doc_id(file_path)
+        # 生成文档 ID；上传接口会传入随机 document_id，避免不同用户或同名文件冲突。
+        doc_id = metadata.get("document_id") or metadata.get("doc_id") or self._generate_doc_id(file_path)
+        metadata.pop("doc_id", None)
+        metadata = {**metadata, "document_id": doc_id}
         
         # 第一层：L1 大块
         l1_docs = self.splitters["l1"].split_text(text)
@@ -171,7 +175,7 @@ class DocumentProcessor:
         
         for l1_idx, l1_doc in enumerate(l1_docs, start=1):
             l1_id = f"{doc_id}_L1_{l1_idx}"
-            l1_meta = {**metadata, "chunk_level": "l1", "doc_id": doc_id}
+            l1_meta = {**metadata, "chunk_level": "l1"}
             
             l1_chunk = HierarchicalChunk(
                 chunk_id=l1_id,
@@ -187,7 +191,7 @@ class DocumentProcessor:
             l2_docs = self.splitters["l2"].split_text(l1_doc)
             for l2_idx, l2_doc in enumerate(l2_docs, start=1):
                 l2_id = f"{doc_id}_L1_{l1_idx}_L2_{l2_idx}"
-                l2_meta = {**metadata, "chunk_level": "l2", "doc_id": doc_id}
+                l2_meta = {**metadata, "chunk_level": "l2"}
                 
                 l2_chunk = HierarchicalChunk(
                     chunk_id=l2_id,
@@ -204,7 +208,7 @@ class DocumentProcessor:
                 l3_docs = self.splitters["l3"].split_text(l2_doc)
                 for l3_idx, l3_doc in enumerate(l3_docs, start=1):
                     l3_id = f"{doc_id}_L1_{l1_idx}_L2_{l2_idx}_L3_{l3_idx}"
-                    l3_meta = {**metadata, "chunk_level": "l3", "doc_id": doc_id, "parent_l2_id": l2_id, "parent_l1_id": l1_id}
+                    l3_meta = {**metadata, "chunk_level": "l3", "parent_l2_id": l2_id, "parent_l1_id": l1_id}
                     
                     l3_chunk = DocumentChunk(
                         chunk_id=l3_id,

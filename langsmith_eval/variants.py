@@ -85,17 +85,19 @@ class RetrieverNoRerank(Retriever):
         query,
         query_dense_vector,
         query_sparse_vector=None,
+        user_id=None,
         top_k=None,
         rerank_top_n=None,
     ):
         top_k = top_k or settings.RETRIEVAL_CONFIG["initial_top_k"]
         rerank_top_n = rerank_top_n or settings.RETRIEVAL_CONFIG["rerank_top_n"]
+        user_id = user_id or settings.DEFAULT_USER_ID
 
         if query_sparse_vector is None:
-            query_sparse_vector = self.get_sparse_vector(query)
+            query_sparse_vector = self.get_sparse_vector(query, user_id=user_id)
 
         hybrid_results = self.hybrid_search(
-            query_dense_vector, query_sparse_vector, top_k
+            user_id, query_dense_vector, query_sparse_vector, top_k
         )
 
         final_results = []

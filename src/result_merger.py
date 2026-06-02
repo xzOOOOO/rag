@@ -39,7 +39,7 @@ def merge_retrieval_results(
     return merged
 
 
-async def get_parent_chunks(chat_store: ChatStore, chunk_ids: List[str]) -> Dict[str, HierarchicalChunk]:
+async def get_parent_chunks(chat_store: ChatStore, user_id: str, chunk_ids: List[str]) -> Dict[str, HierarchicalChunk]:
     """
     从数据库获取父块并转换为 HierarchicalChunk
     将 ORM 模型转换为 Pydantic 模型，供 Auto-merger 使用。
@@ -47,7 +47,7 @@ async def get_parent_chunks(chat_store: ChatStore, chunk_ids: List[str]) -> Dict
     if not chunk_ids:
         return {}
     
-    orm_chunks = await chat_store.get_parent_chunks(chunk_ids)
+    orm_chunks = await chat_store.get_parent_chunks(user_id, chunk_ids)
     
     pydantic_chunks = {}
     for chunk_id, orm_chunk in orm_chunks.items():
